@@ -1,0 +1,25 @@
+[Unit]
+Description=Telegram Premium Subscription Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=premiumbot
+Group=premiumbot
+WorkingDirectory=/opt/premiumbot
+EnvironmentFile=/etc/premiumbot.env
+ExecStart=/opt/premiumbot/.venv/bin/python main.py
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/premiumbot/data
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,129 @@
+"""Membership events.
+
+Telegram sends ``chat_member`` updates to every bot that administers a chat, no
+matter who approved the join (a person, another auto-accept bot, or a link).
+That is how this bot learns about accepted members without any integration.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from aiogram import Router
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import ChatJoinRequest, ChatMemberUpdated
+
+from keyboards import user as kb
+from keyboards.admin import cb, markup
+from services import access, messaging, referrals, users, welcome
+from services.context import App
+from utils.text import esc, render
+from utils.timeutil import DAY, now_ts
+
+log = logging.getLogger(__name__)
+
+
+def _present(member) -> bool:
+    if member.status in ("creator", "administrator", "member"):
+        return True
+    return member.status == "restricted" and bool(member.is_member)
+
+
+async def _public_prompt(app: App, chat_id: int, first_name: str) -> None:
+    dest = app.settings.get("welcome_dest_chat_id")
+    target = int(dest) if dest.lstrip("-").isdigit() else chat_id
+    text = render(app.settings.get("public_prompt_text"), first_name=esc(first_name))
+    sent = await messaging.send(app, target, text, reply_markup=kb.links(
+        [("Open my dashboard", f"https://t.me/{app.bot_username}?start=welcome")]))
+    if sent is None:
+        return
+
+    async def delete_later() -> None:
+        await asyncio.sleep(app.settings.number("public_prompt_delete_seconds"))
+        try:
+            await app.bot.delete_message(target, sent.message_id)
+        except TelegramAPIError:
+            pass
+
+    app.spawn(delete_later())
+
+
+async def on_member(event: ChatMemberUpdated, app: App) -> None:
+    member = event.new_chat_member.user
+    if member.is_bot or _present(event.old_chat_member) or not _present(event.new_chat_member):
+        return
+    role = access.role_of(app, event.chat.id)
+    if role is None:
+        return
+    s = app.settings
+
+    def work(conn):
+        row = users.upsert(conn, member.id, member.username, member.first_name)
+        credit = None
+        if role == "main":
+            credit = referrals.confirm(
+                conn, member.id, s.number("referral_target"), s.number("referral_reward_days")
+            ) if s.flag("referral_enabled") else None
+            conn.execute(
+                "UPDATE users SET member_since=COALESCE(member_since, ?) WHERE user_id=?",
+                (now_ts(), member.id),
+            )
+        users.log(conn, member.id, "joined", role)
+        return row, credit
+
+    row, credit = await app.db.run(work)
+    if credit:
+        await welcome.announce_credit(app, credit)
+
+    welcomes = role == "main" or (role == "premium_channel" and s.flag("welcome_on_channel_join"))
+    if not welcomes or row["is_banned"]:
+        return
+    if row["welcomed_at"] and now_ts() - row["welcomed_at"] < DAY and row["member_since"]:
+        return
+    # Telegram only allows a private message to users who started the bot.
+    if row["started_at"] and await welcome.send_dashboard(app, member.id):
+        return
+    if s.flag("public_prompt_enabled"):
+        await _public_prompt(app, event.chat.id, member.first_name)
+
+
+async def on_join_request(event: ChatJoinRequest, app: App) -> None:
+    """Gate only requests made through this bot's own premium/advanced links."""
+    role = access.role_of(app, event.chat.id)
+    link = event.invite_link
+    if role in (None, "main") or link is None or link.creator.id != app.bot.id:
+        return
+    try:
+        if await access.entitled(app, event.from_user.id, role):
+            await app.bot.approve_chat_join_request(event.chat.id, event.from_user.id)
+        else:
+            await app.bot.decline_chat_join_request(event.chat.id, event.from_user.id)
+    except TelegramAPIError as exc:
+        log.warning("join request in %s failed: %s", event.chat.id, exc)
+
+
+async def on_bot_status(event: ChatMemberUpdated, app: App) -> None:
+    chat = event.chat
+    if chat.type == "private":
+        blocked = 1 if event.new_chat_member.status == "kicked" else 0
+        await app.db.execute("UPDATE users SET is_blocked=? WHERE user_id=?", blocked, chat.id)
+        return
+    if event.new_chat_member.status != "administrator":
+        return
+    if not await app.db.run(users.is_admin, event.from_user.id, app.config.admin_id):
+        return
+    rows = [[cb(f"Use as {label}", f"a:role:{role}:{chat.id}")]
+            for role, (_, _, label) in access.ROLES.items()]
+    await messaging.send(
+        app, event.from_user.id,
+        f"I am now an admin in <b>{esc(chat.title)}</b> (<code>{chat.id}</code>).\n"
+        "What should this chat be?", reply_markup=markup(rows),
+    )
+
+
+def build_router() -> Router:
+    router = Router(name="membership")
+    router.chat_member.register(on_member)
+    router.chat_join_request.register(on_join_request)
+    router.my_chat_member.register(on_bot_status)
+    return router

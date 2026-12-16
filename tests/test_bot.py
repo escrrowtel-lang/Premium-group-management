@@ -1,0 +1,286 @@
+"""End-to-end: real aiogram dispatcher, fake Telegram Bot API."""
+import itertools
+import logging
+from datetime import datetime, timezone
+
+import pytest
+
+pytest.importorskip("aiogram")
+
+from aiogram import Bot  # noqa: E402
+from aiogram.client.default import DefaultBotProperties  # noqa: E402
+from aiogram.client.session.base import BaseSession  # noqa: E402
+from aiogram.types import Update  # noqa: E402
+
+from config import Config  # noqa: E402
+from main import build_dispatcher, create_app  # noqa: E402
+from services import worker  # noqa: E402
+
+ADMIN, ALICE, BOB, BOT_ID = 1, 1001, 1002, 999
+MAIN, PREMIUM = -1000000000001, -1000000000002
+ids = itertools.count(1)
+
+
+def tg_user(uid):
+    return {"id": uid, "is_bot": uid == BOT_ID, "first_name": f"U{uid}", "username": f"u{uid}"}
+
+
+class FakeSession(BaseSession):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+        self.members = {}
+
+    async def close(self):
+        pass
+
+    async def stream_content(self, *args, **kwargs):
+        yield b""
+
+    async def make_request(self, bot, method, timeout=None):
+        name = type(method).__name__
+        self.calls.append((name, method))
+        if name in ("SendMessage", "SendInvoice", "EditMessageText"):
+            chat_id = method.chat_id or ADMIN
+            result = {"message_id": next(ids), "date": 0,
+                      "chat": {"id": chat_id, "type": "private"}, "text": "x"}
+        elif name == "GetChatMember":
+            status = self.members.get((int(method.chat_id), method.user_id), "left")
+            result = {"status": status, "user": tg_user(method.user_id)}
+        elif name == "CreateChatInviteLink":
+            result = {"invite_link": f"https://t.me/+link{abs(int(method.chat_id))}",
+                      "creator": tg_user(BOT_ID), "creates_join_request": True,
+                      "is_primary": False, "is_revoked": False}
+        elif name == "GetStarTransactions":
+            result = {"transactions": []}
+        elif name == "GetMyStarBalance":
+            result = {"amount": 15}
+        elif name == "CopyMessage":
+            result = {"message_id": next(ids)}
+        else:
+            result = True
+        response = self.check_response(
+            bot=bot, method=method, status_code=200,
+            content=self.json_dumps({"ok": True, "result": result}))
+        return response.result
+
+    def sent(self, name, chat_id=None):
+        return [m for n, m in self.calls
+                if n == name and (chat_id is None or m.chat_id == chat_id)]
+
+
+class Errors(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.ERROR)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+class Env:
+    def __init__(self, loop, app, session):
+        self.loop, self.app, self.session = loop, app, session
+        self.dp = build_dispatcher(app, throttle=0)
+
+    def run(self, coro):
+        return self.loop.run_until_complete(coro)
+
+    def feed(self, **update):
+        self.run(self.dp.feed_update(
+            self.app.bot, Update.model_validate({"update_id": next(ids), **update})))
+
+    def message(self, uid, text=None, **extra):
+        data = {"message_id": next(ids), "date": 0, "chat": {"id": uid, "type": "private"},
+                "from": tg_user(uid), **extra}
+        if text is not None:
+            data["text"] = text
+            if text.startswith("/"):
+                data["entities"] = [{"type": "bot_command", "offset": 0,
+                                     "length": len(text.split()[0])}]
+        self.feed(message=data)
+
+    def tap(self, uid, data):
+        self.feed(callback_query={
+            "id": str(next(ids)), "from": tg_user(uid), "chat_instance": "c", "data": data,
+            "message": {"message_id": next(ids), "date": 1, "text": "m",
+                        "chat": {"id": uid, "type": "private"}, "from": tg_user(BOT_ID)}})
+
+    def join(self, uid, chat_id):
+        self.session.members[(chat_id, uid)] = "member"
+        self.feed(chat_member={
+            "chat": {"id": chat_id, "type": "supergroup", "title": "G"},
+            "from": tg_user(uid), "date": 0,
+            "old_chat_member": {"status": "left", "user": tg_user(uid)},
+            "new_chat_member": {"status": "member", "user": tg_user(uid)}})
+
+    def join_request(self, uid, chat_id, creator=BOT_ID):
+        self.feed(chat_join_request={
+            "chat": {"id": chat_id, "type": "supergroup", "title": "G"},
+            "from": tg_user(uid), "user_chat_id": uid, "date": 0,
+            "invite_link": {"invite_link": "https://t.me/+x", "creator": tg_user(creator),
+                            "creates_join_request": True, "is_primary": False,
+                            "is_revoked": False}})
+
+    def one(self, sql, *params):
+        return self.run(self.app.db.one(sql, *params))
+
+
+@pytest.fixture
+def env(loop, tmp_path):
+    session = FakeSession()
+    bot = Bot(f"{BOT_ID}:TEST", session=session,
+              default=DefaultBotProperties(parse_mode="HTML"))
+    app = loop.run_until_complete(
+        create_app(Config(bot.token, ADMIN, tmp_path / "bot.db"), bot))
+    app.bot_username = "TestBot"
+    errors = Errors()
+    logging.getLogger().addHandler(errors)
+    env = Env(loop, app, session)
+    env.run(app.settings.set("main_chat_id", str(MAIN)))
+    env.run(app.settings.set("premium_group_id", str(PREMIUM)))
+    yield env
+    logging.getLogger().removeHandler(errors)
+    env.run(app.stop_tasks())
+    env.run(app.db.close())
+    assert not errors.records, [r.getMessage() + str(r.exc_info) for r in errors.records]
+
+
+def test_update_types_include_membership(env):
+    used = set(env.dp.resolve_used_update_types())
+    assert {"message", "callback_query", "pre_checkout_query", "chat_member",
+            "chat_join_request", "my_chat_member"} <= used
+
+
+def test_start_shows_four_buttons(env):
+    env.message(ALICE, "/start")
+    rows = env.session.sent("SendMessage", ALICE)[0].reply_markup.inline_keyboard
+    assert len(rows) == 4
+    assert rows[0][0].url.startswith("https://t.me/share/url?")
+    assert "ref_1001" in rows[0][0].url
+
+
+def test_admin_panel_is_restricted(env):
+    env.message(ALICE, "/admin")
+    env.tap(ALICE, "a:dash")
+    env.tap(ALICE, "a:u:life:1001")
+    assert not env.session.sent("EditMessageText")
+    assert not any("Admin Panel" in m.text for m in env.session.sent("SendMessage", ALICE))
+    assert env.one("SELECT * FROM subscriptions") is None
+
+
+def test_every_admin_section_renders(env):
+    env.message(ADMIN, "/start")
+    env.message(ADMIN, "/admin")
+    home = env.session.sent("SendMessage", ADMIN)[-1].reply_markup.inline_keyboard
+    buttons = [b.callback_data for row in home for b in row]
+    assert len(buttons) == 17
+    for data in buttons + ["a:s:subs", "a:p:view:1", "a:m:view:1", "a:u:view:1",
+                           "a:u:buys:1", "a:plist:0", "a:tx:0", "a:admins"]:
+        before = len(env.session.calls)
+        env.tap(ADMIN, data)
+        assert len(env.session.calls) > before, data
+
+
+def test_admin_edits_setting_and_toggle(env):
+    env.tap(ADMIN, "a:e:referral_target:referral")
+    env.message(ADMIN, "zero")
+    env.message(ADMIN, "5")
+    assert env.app.settings.number("referral_target") == 5
+    env.tap(ADMIN, "a:t:btn_custom_enabled:buttons")
+    assert not env.app.settings.flag("btn_custom_enabled")
+    env.tap(ADMIN, "a:p:price:1")
+    env.message(ADMIN, "25")
+    assert env.one("SELECT stars FROM plans WHERE id=1")[0] == 25
+
+
+def test_commands_work_while_admin_input_pending(env):
+    env.tap(ADMIN, "a:find")
+    env.message(ADMIN, "/start")
+    assert any("Welcome" in m.text for m in env.session.sent("SendMessage", ADMIN))
+
+
+def test_stars_payment_flow(env):
+    env.message(ALICE, "/start")
+    env.tap(ALICE, "u:plan:1")
+    invoice = env.session.sent("SendInvoice")[0]
+    assert (invoice.currency, invoice.prices[0].amount, invoice.provider_token) == ("XTR", 15, "")
+    env.feed(pre_checkout_query={
+        "id": "q", "from": tg_user(ALICE), "currency": "XTR", "total_amount": 15,
+        "invoice_payload": invoice.payload})
+    assert env.session.sent("AnswerPreCheckoutQuery")[-1].ok
+    assert env.one("SELECT * FROM subscriptions") is None, "no access before payment"
+    payment = {"currency": "XTR", "total_amount": 15, "invoice_payload": invoice.payload,
+               "telegram_payment_charge_id": "charge-1", "provider_payment_charge_id": ""}
+    env.message(ALICE, successful_payment=payment)
+    expires = env.one("SELECT expires_at FROM subscriptions")[0]
+    env.message(ALICE, successful_payment=payment)
+    assert env.one("SELECT expires_at FROM subscriptions")[0] == expires
+    assert env.one("SELECT COUNT(*) FROM payments")[0] == 1
+    env.tap(ADMIN, "a:refund_ok:1")
+    assert env.session.sent("RefundStarPayment")
+    assert env.one("SELECT status FROM payments")[0] == "refunded"
+
+
+def test_referral_counts_only_after_join(env):
+    env.message(ALICE, "/start")
+    env.message(BOB, f"/start ref_{ALICE}")
+    assert env.one("SELECT referral_total FROM users WHERE user_id=?", ALICE)[0] == 0
+    env.join(BOB, MAIN)
+    env.join(BOB, MAIN)
+    env.message(BOB, f"/start ref_{ALICE}")
+    assert env.one("SELECT referral_total FROM users WHERE user_id=?", ALICE)[0] == 1
+
+
+def test_join_sends_private_welcome_only_to_started_users(env):
+    env.join(BOB, MAIN)
+    assert not env.session.sent("SendMessage")
+    env.message(ALICE, "/start")
+    env.run(env.app.db.execute("UPDATE users SET welcomed_at=NULL"))
+    before = len(env.session.sent("SendMessage", ALICE))
+    env.join(ALICE, MAIN)
+    assert len(env.session.sent("SendMessage", ALICE)) == before + 1
+
+
+def test_join_requests_are_gated(env):
+    env.message(ALICE, "/start")
+    env.join_request(ALICE, PREMIUM)
+    assert env.session.sent("DeclineChatJoinRequest")
+    env.join_request(BOB, PREMIUM, creator=ADMIN)
+    assert len(env.session.sent("DeclineChatJoinRequest")) == 1, "other links are left alone"
+    env.tap(ADMIN, f"a:u:life:{ALICE}")
+    env.join_request(ALICE, PREMIUM)
+    assert env.session.sent("ApproveChatJoinRequest")
+
+
+def test_expired_user_is_removed(env):
+    env.message(ALICE, "/start")
+    env.tap(ADMIN, f"a:u:add:{ALICE}")
+    env.message(ADMIN, "2")
+    env.session.members[(PREMIUM, ALICE)] = "member"
+    env.run(env.app.db.execute("UPDATE subscriptions SET expires_at=1"))
+    env.run(worker.tick(env.app))
+    assert env.session.sent("BanChatMember", PREMIUM)
+    assert env.session.sent("UnbanChatMember", PREMIUM)
+    assert env.one("SELECT COUNT(*) FROM removals")[0] == 0
+
+
+def test_banned_user_is_blocked(env):
+    env.message(ALICE, "/start")
+    env.tap(ADMIN, f"a:u:ban:{ALICE}")
+    env.tap(ALICE, "u:buy")
+    assert env.session.sent("AnswerCallbackQuery")[-1].show_alert
+
+
+def test_broadcast(env):
+    env.message(ALICE, "/start")
+    env.tap(ADMIN, "a:bc")
+    env.message(ADMIN, "Hello all")
+
+    async def finish():
+        for task in list(env.app.tasks):
+            await task
+
+    env.tap(ADMIN, "a:bcgo:all:5")
+    env.run(finish())
+    assert env.session.sent("CopyMessage", ALICE)

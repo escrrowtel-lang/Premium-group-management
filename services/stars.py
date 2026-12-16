@@ -1,0 +1,90 @@
+"""Telegram Stars API: balance, refunds and reconciliation of missed payments."""
+from __future__ import annotations
+
+import logging
+
+from aiogram.exceptions import TelegramAPIError
+
+from keyboards import user as kb
+from services import access, messaging, payments, subscriptions
+from services.context import App
+from utils.text import esc
+
+log = logging.getLogger(__name__)
+
+
+async def balance(app: App) -> int | None:
+    try:
+        return (await app.bot.get_my_star_balance()).amount
+    except TelegramAPIError as exc:
+        log.warning("star balance unavailable: %s", exc)
+        return None
+
+
+async def payment_done(app: App, user_id: int, result: str, stars: int) -> None:
+    if result == "applied":
+        sub = await app.db.run(subscriptions.get, user_id)
+        await messaging.send(
+            app, user_id,
+            f"✅ Payment received.\n{subscriptions.describe(sub)}",
+            reply_markup=kb.links(await access.premium_links(app)),
+        )
+        await messaging.notify_admins(app, f"⭐ {stars} Stars from <code>{user_id}</code>")
+    elif result == "unmatched":
+        await messaging.send(
+            app, user_id, "Your payment was received but needs a manual check. See /paysupport."
+        )
+        await messaging.notify_admins(
+            app, f"⚠️ Unmatched payment of {stars} Stars from <code>{user_id}</code>. "
+                 "Check Payment Management."
+        )
+
+
+async def refund(app: App, payment_id: int) -> str:
+    row = await app.db.one("SELECT * FROM payments WHERE id=?", payment_id)
+    if row is None or row["status"] == "refunded":
+        return "Nothing to refund."
+    try:
+        await app.bot.refund_star_payment(
+            user_id=row["user_id"], telegram_payment_charge_id=row["telegram_charge_id"]
+        )
+    except TelegramAPIError as exc:
+        return f"Telegram refused the refund: {esc(exc)}"
+    await app.db.run(payments.mark_refunded, row["telegram_charge_id"])
+    await messaging.send(app, row["user_id"], f"↩️ Your payment of {row['stars']} Stars was refunded.")
+    return "Refunded."
+
+
+async def reconcile(app: App) -> int:
+    """Apply payments or refunds Telegram knows about but we never processed.
+
+    Covers a crash or database error between payment and grant. Transactions
+    older than this database are ignored.
+    """
+    installed = app.settings.number("installed_at")
+    offset = app.settings.number("star_tx_offset")
+    applied = 0
+    while True:
+        page = (await app.bot.get_star_transactions(offset=offset, limit=100)).transactions
+        for tx in page:
+            if int(tx.date.timestamp()) < installed:
+                continue
+            source, receiver = tx.source, tx.receiver
+            if source is not None and source.type == "user" and source.invoice_payload:
+                if payments.Order.parse(source.invoice_payload) is None:
+                    continue
+                result = await app.db.run(
+                    lambda c: payments.apply_payment(
+                        c, charge_id=tx.id, provider_charge_id="", user_id=source.user.id,
+                        stars=tx.amount, payload=source.invoice_payload,
+                    )
+                )
+                if result != "duplicate":
+                    applied += 1
+                    await payment_done(app, source.user.id, result, tx.amount)
+            elif receiver is not None and receiver.type == "user":
+                await app.db.run(payments.mark_refunded, tx.id)
+        offset += len(page)
+        await app.settings.set("star_tx_offset", str(offset))
+        if len(page) < 100:
+            return applied
