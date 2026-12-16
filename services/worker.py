@@ -7,6 +7,7 @@ import logging
 from keyboards import user as kb
 from services import access, messaging, stars, subscriptions
 from services.context import App
+from utils.text import esc, render
 from utils.timeutil import DAY, fmt_left, fmt_ts, now_ts
 
 log = logging.getLogger(__name__)
@@ -26,10 +27,17 @@ async def tick(app: App) -> None:
             reply_markup=kb.renew(),
         )
     chats = access.premium_chat_ids(app) if app.settings.flag("expiry_removal_enabled") else []
-    for user_id in await app.db.run(subscriptions.expire_due, chats, now):
-        await messaging.send(
-            app, user_id, "⌛ Your premium access has expired.", reply_markup=kb.renew()
-        )
+    expired = await app.db.run(subscriptions.expire_due, chats, now)
+    if expired:
+        names = esc(await access.chat_titles(app, access.premium_chat_ids(app)))
+        text = render(app.settings.get("expired_text"), chats=names)
+        markup = kb.renew()
+        markup.inline_keyboard += [
+            [kb.link(f"↩️ Join {label} again", url)]
+            for label, url in await access.premium_links(app)
+        ]
+        for user_id in expired:
+            await messaging.send(app, user_id, text, reply_markup=markup)
     await access.process_removals(app)
 
 

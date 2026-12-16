@@ -51,6 +51,12 @@ class FakeSession(BaseSession):
             result = {"invite_link": f"https://t.me/+link{abs(int(method.chat_id))}",
                       "creator": tg_user(BOT_ID), "creates_join_request": True,
                       "is_primary": False, "is_revoked": False}
+        elif name == "GetChat":
+            result = {"id": int(method.chat_id), "type": "supergroup", "title": "VIP Club",
+                      "accent_color_id": 0, "max_reaction_count": 0,
+                      "accepted_gift_types": {"unlimited_gifts": False, "limited_gifts": False,
+                                              "unique_gifts": False, "premium_subscription": False,
+                                              "gifts_from_channels": False}}
         elif name == "GetStarTransactions":
             result = {"transactions": []}
         elif name == "GetMyStarBalance":
@@ -262,6 +268,10 @@ def test_expired_user_is_removed(env):
     env.run(worker.tick(env.app))
     assert env.session.sent("BanChatMember", PREMIUM)
     assert env.session.sent("UnbanChatMember", PREMIUM)
+    notice = next(m for m in env.session.sent("SendMessage", ALICE) if "has ended" in m.text)
+    assert "VIP Club" in notice.text
+    buttons = [b for row in notice.reply_markup.inline_keyboard for b in row]
+    assert buttons[0].callback_data == "u:buy" and buttons[1].url
     assert env.one("SELECT COUNT(*) FROM removals")[0] == 0
 
 
@@ -284,3 +294,30 @@ def test_broadcast(env):
     env.tap(ADMIN, "a:bcgo:all:5")
     env.run(finish())
     assert env.session.sent("CopyMessage", ALICE)
+
+
+def test_main_request_gets_instant_welcome_once(env):
+    env.join_request(BOB, MAIN, creator=ADMIN)
+    sent = env.session.sent("SendMessage", BOB)
+    assert len(sent) == 1
+    buttons = [b for row in sent[0].reply_markup.inline_keyboard for b in row]
+    assert len(buttons) == 4
+    assert any(b.url and b.url.endswith("?start=buy") for b in buttons)
+    assert not env.session.sent("ApproveChatJoinRequest")
+    env.join(BOB, MAIN)
+    assert len(env.session.sent("SendMessage", BOB)) == 1
+
+
+def test_main_request_approved_after_message_when_enabled(env):
+    env.run(env.app.settings.set("approve_main_requests", "1"))
+    env.join_request(BOB, MAIN, creator=ADMIN)
+    names = [n for n, _ in env.session.calls]
+    assert names.index("SendMessage") < names.index("ApproveChatJoinRequest")
+
+
+def test_unpaid_premium_request_is_told_how_to_pay_before_decline(env):
+    env.join_request(BOB, PREMIUM)
+    names = [n for n, _ in env.session.calls]
+    assert names.index("SendMessage") < names.index("DeclineChatJoinRequest")
+    button = env.session.sent("SendMessage", BOB)[0].reply_markup.inline_keyboard[0][0]
+    assert button.url.endswith("?start=buy")

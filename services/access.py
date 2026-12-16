@@ -83,6 +83,16 @@ async def premium_links(app: App) -> list[tuple[str, str]]:
     return links
 
 
+async def chat_titles(app: App, chat_ids: list[int]) -> str:
+    titles = []
+    for cid in chat_ids:
+        try:
+            titles.append((await app.bot.get_chat(cid)).title or str(cid))
+        except TelegramAPIError as exc:
+            log.warning("cannot read chat %s: %s", cid, exc)
+    return ", ".join(titles) or "Premium"
+
+
 async def entitled(app: App, user_id: int, role: str) -> bool:
     def check(conn) -> bool:
         if users.is_admin(conn, user_id, app.config.admin_id):

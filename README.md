@@ -67,7 +67,7 @@ docker run -d --restart unless-stopped --env-file .env -v premiumbot-data:/app/d
 
    | Chat | Bot permissions |
    |---|---|
-   | Main group | admin (to receive joins); *Ban users* if bans should apply |
+   | Main group / channel | *Invite users via link* (to receive join requests); *Ban users* if bans should apply |
    | Premium group / channel, Advanced group | *Invite users via link*, *Ban users* |
    | Channel used for onboarding prompts | *Post messages* |
 
@@ -89,6 +89,20 @@ already pressed Start get the welcome privately when they join. For others you
 can enable **Post onboarding prompt** (Welcome Editor): a short, auto-deleted
 message in the chat with a "Open my dashboard" button. It shows only the first
 name; status and referral data stay private.
+
+### Instant message on a join request
+When the invite link requires approval, the bot messages the requester as soon as
+the request arrives, even if they never pressed Start. Telegram allows this only
+for 5 minutes and only while the request is pending. If an auto-accept bot
+approves first, the message can fail. For a guaranteed order, turn auto-accept
+off for that chat and enable **Approve main requests after DM** (Welcome Editor).
+
+This does not open a lasting chat. Buttons in that message therefore open the
+bot, so the user presses Start and can receive later reminders.
+
+In premium chats an unpaid requester gets a payment message; after paying they
+send the request again. On expiry, the message names the premium chats and has
+Renew and Join-again buttons.
 
 ### Referrals
 A referral counts once, when all of these hold:

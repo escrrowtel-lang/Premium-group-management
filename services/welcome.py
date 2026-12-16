@@ -30,12 +30,13 @@ async def build(app: App, user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         total_referrals=user["referral_total"],
     )
     share = share_url(referral_link(app.bot_username, user_id), s.get("share_text"))
-    return text, kb.welcome(s, share)
+    start_url = None if user["started_at"] else f"https://t.me/{app.bot_username}?start="
+    return text, kb.welcome(s, share, start_url)
 
 
-async def send_dashboard(app: App, user_id: int) -> bool:
+async def send_dashboard(app: App, user_id: int, chat_id: int | None = None) -> bool:
     text, markup = await build(app, user_id)
-    message = await messaging.send(app, user_id, text, reply_markup=markup)
+    message = await messaging.send(app, chat_id or user_id, text, reply_markup=markup)
     if message is not None:
         await app.db.execute("UPDATE users SET welcomed_at=? WHERE user_id=?", now_ts(), user_id)
     return message is not None

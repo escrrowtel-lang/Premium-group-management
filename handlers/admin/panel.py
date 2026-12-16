@@ -20,8 +20,8 @@ PAGE = 15
 
 PERMISSIONS = (
     "<b>Make this bot an administrator</b> in every configured chat:\n"
-    "• Main group: admin (needed to receive join events); add <i>Ban users</i> "
-    "if bans should apply there.\n"
+    "• Main group/channel: admin with <i>Invite users via link</i> (needed for "
+    "join requests); add <i>Ban users</i> if bans should apply there.\n"
     "• Premium group/channel and Advanced group: <i>Invite users via link</i> and "
     "<i>Ban users</i>.\n"
     "• To post onboarding prompts in a channel: <i>Post messages</i>.\n"
@@ -46,9 +46,9 @@ async def chat_report(app: App) -> str:
             lines.append(f"❌ {label}: bot is not an admin")
             continue
         missing = []
+        if not getattr(me, "can_invite_users", False):
+            missing.append("Invite users")
         if role != "main":
-            if not getattr(me, "can_invite_users", False):
-                missing.append("Invite users")
             if not getattr(me, "can_restrict_members", False):
                 missing.append("Ban users")
         lines.append(f"⚠️ {label}: missing {', '.join(missing)}" if missing else f"✅ {label}: ready")

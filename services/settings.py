@@ -38,6 +38,11 @@ _SPECS = [
     Spec("public_prompt_delete_seconds", "120", "int", "welcome", "Prompt auto-delete (sec)", 10, 3600),
     Spec("welcome_dest_chat_id", "", "chat", "welcome", "Prompt destination (empty = joined chat)"),
     Spec("welcome_on_channel_join", "1", "bool", "welcome", "Welcome on channel join"),
+    Spec("dm_on_request", "1", "bool", "welcome", "DM instantly on join request"),
+    Spec("approve_main_requests", "0", "bool", "welcome", "Approve main requests after DM"),
+    Spec("request_pay_text",
+         "🔒 <b>{chat}</b> is for subscribers only.\n\n1. Tap the button below and pay with Stars.\n"
+         "2. Then send the join request again.", "html", "welcome", "Unpaid request message"),
 
     Spec("btn_share_text", "🎁 Share & Get Free Day", "text", "buttons", "Share button name"),
     Spec("btn_share_enabled", "1", "bool", "buttons", "Share button"),
@@ -71,6 +76,9 @@ _SPECS = [
     Spec("advanced_group_link", "", "url", "chats", "Advanced group static link"),
 
     Spec("expiry_removal_enabled", "1", "bool", "subs", "Remove expired users"),
+    Spec("expired_text",
+         "⌛ Your subscription for <b>{chats}</b> has ended.\n\n1. Tap <b>Renew</b> and pay with Stars.\n"
+         "2. Then use the button to join again.", "html", "subs", "Expiry message"),
     Spec("reminder_hours", "24,1", "hours", "subs", "Reminder hours before expiry"),
 
     Spec("payments_enabled", "1", "bool", "payments", "Stars payments"),
