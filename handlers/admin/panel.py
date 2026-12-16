@@ -22,7 +22,7 @@ PERMISSIONS = (
     "<b>Make this bot an administrator</b> in every configured chat:\n"
     "• Main group/channel: admin with <i>Invite users via link</i> (needed for "
     "join requests); add <i>Ban users</i> if bans should apply there.\n"
-    "• Premium group/channel and Advanced group: <i>Invite users via link</i> and "
+    "• Premium group/channel: <i>Invite users via link</i> and "
     "<i>Ban users</i>.\n"
     "• To post onboarding prompts in a channel: <i>Post messages</i>.\n"
     "Your auto-accept bot should not handle the premium or advanced chats, or it "

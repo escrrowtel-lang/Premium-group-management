@@ -48,6 +48,18 @@ def add_days(conn: sqlite3.Connection, user_id: int, days: int, now: int | None 
     _save(conn, user_id, max(current, now) + days * DAY, lifetime, now)
 
 
+def grant_trial(conn: sqlite3.Connection, user_id: int, days: int, now: int | None = None) -> bool:
+    """One free trial per account, only for people who never had a subscription."""
+    if days <= 0 or get(conn, user_id) is not None:
+        return False
+    used = conn.execute(
+        "INSERT OR IGNORE INTO grants(user_id, kind) VALUES(?, 'trial')", (user_id,))
+    if not used.rowcount:
+        return False
+    add_days(conn, user_id, days, now)
+    return True
+
+
 def remove_days(conn: sqlite3.Connection, user_id: int, days: int, now: int | None = None) -> None:
     """Shorten timed access. The expiry worker handles anything that lapses."""
     if days <= 0:

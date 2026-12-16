@@ -57,7 +57,8 @@ async def invite_link(app: App, role: str) -> str | None:
     so sharing the link does not share access.
     """
     cid = chat_id(app, role)
-    if cid is not None:
+    # The advanced group uses only the admin's own link; the bot never creates one.
+    if cid is not None and role != "advanced":
         key = f"link_cache:{cid}"
         cached = app.settings.get(key)
         if cached:

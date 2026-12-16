@@ -104,6 +104,18 @@ In premium chats an unpaid requester gets a payment message; after paying they
 send the request again. On expiry, the message names the premium chats and has
 Renew and Join-again buttons.
 
+### Free trial and only-you messages
+A new joiner or requester of the main or a premium chat gets **1 free day** once,
+if they never had a subscription (Welcome Editor, 0 turns it off). Premium
+requests made through the bot's link are then approved, and the user is removed
+when the day ends unless they paid.
+
+In groups the bot also posts a message only the new member can see. Telegram does
+not offer this in channels, where only the private message applies.
+
+The **Advanced group** uses only the static link you set. The bot never creates a
+link for it and never approves or declines its join requests.
+
 ### Referrals
 A referral counts once, when all of these hold:
 - the invited account is new to the bot and was not already in the main group;

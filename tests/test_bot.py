@@ -145,6 +145,7 @@ def env(loop, tmp_path):
     env = Env(loop, app, session)
     env.run(app.settings.set("main_chat_id", str(MAIN)))
     env.run(app.settings.set("premium_group_id", str(PREMIUM)))
+    env.run(app.settings.set("trial_days", "0"))  # trial tests switch it on
     yield env
     logging.getLogger().removeHandler(errors)
     env.run(app.stop_tasks())
@@ -321,3 +322,32 @@ def test_unpaid_premium_request_is_told_how_to_pay_before_decline(env):
     assert names.index("SendMessage") < names.index("DeclineChatJoinRequest")
     button = env.session.sent("SendMessage", BOB)[0].reply_markup.inline_keyboard[0][0]
     assert button.url.endswith("?start=buy")
+
+
+ADVANCED = -1000000000003
+
+
+def test_free_trial_is_given_once(env):
+    env.run(env.app.settings.set("trial_days", "1"))
+    env.join_request(BOB, PREMIUM)
+    assert env.session.sent("ApproveChatJoinRequest")
+    assert any("day(s) free" in m.text for m in env.session.sent("SendMessage", BOB))
+    env.run(env.app.db.execute("UPDATE subscriptions SET expires_at=1"))
+    env.run(worker.tick(env.app))
+    env.join_request(BOB, PREMIUM)
+    assert env.session.sent("DeclineChatJoinRequest")
+    assert env.one("SELECT expires_at FROM subscriptions")[0] == 1
+
+
+def test_group_join_sends_message_only_the_member_sees(env):
+    env.join(BOB, MAIN)
+    notice = env.session.sent("SendMessage", MAIN)[0]
+    assert notice.ephemeral_message_parameters.receiver_user_id == BOB
+
+
+def test_advanced_requests_are_never_decided(env):
+    env.run(env.app.settings.set("advanced_group_id", str(ADVANCED)))
+    env.join_request(BOB, ADVANCED)
+    assert not env.session.sent("ApproveChatJoinRequest")
+    assert not env.session.sent("DeclineChatJoinRequest")
+    assert not env.session.sent("CreateChatInviteLink")

@@ -75,6 +75,13 @@ async def on_member(event: ChatMemberUpdated, app: App) -> None:
     if credit:
         await welcome.announce_credit(app, credit)
 
+    if role == "advanced" or row["is_banned"]:
+        return
+    if await welcome.give_trial(app, member.id) and row["started_at"]:
+        await welcome.send_trial_notice(app, member.id)
+    if event.chat.type in ("group", "supergroup") and s.flag("group_private_welcome"):
+        await welcome.group_notice(app, event.chat.id, member.id, member.first_name)
+
     welcomes = role == "main" or (role == "premium_channel" and s.flag("welcome_on_channel_join"))
     if not welcomes or row["is_banned"]:
         return
@@ -92,41 +99,43 @@ async def on_join_request(event: ChatJoinRequest, app: App) -> None:
 
     Telegram lets a bot write to ``user_chat_id`` for 5 minutes, only while the
     request is still pending, so the message must go out before any decision.
-    Premium/advanced requests are decided only for this bot's own links.
+    Premium requests are decided only for this bot's own links. Advanced group
+    requests are never touched: the admin handles them.
     """
     role = access.role_of(app, event.chat.id)
-    if role is None:
+    if role in (None, "advanced"):
         return
     user = event.from_user
     row = await app.db.run(users.upsert, user.id, user.username, user.first_name)
     s = app.settings
     own_link = event.invite_link is not None and event.invite_link.creator.id == app.bot.id
     notify = s.flag("dm_on_request") and not row["is_banned"]
+    trial = not row["is_banned"] and await welcome.give_trial(app, user.id)
     try:
         if role == "main":
             if notify:
                 await welcome.send_dashboard(app, user.id, event.user_chat_id)
+                if trial:
+                    await welcome.send_trial_notice(app, event.user_chat_id)
             if s.flag("approve_main_requests") and not row["is_banned"]:
                 await app.bot.approve_chat_join_request(event.chat.id, user.id)
         elif await access.entitled(app, user.id, role):
+            if trial and notify:
+                await welcome.send_trial_notice(app, event.user_chat_id)
             if own_link:
                 await app.bot.approve_chat_join_request(event.chat.id, user.id)
         else:
             if notify:
-                await _request_notice(app, event, role)
+                await _request_notice(app, event)
             if own_link:
                 await app.bot.decline_chat_join_request(event.chat.id, user.id)
     except TelegramAPIError as exc:
         log.warning("join request in %s failed: %s", event.chat.id, exc)
 
 
-async def _request_notice(app: App, event: ChatJoinRequest, role: str) -> None:
-    if role == "advanced":
-        text = f"🔒 <b>{esc(event.chat.title)}</b> unlocks through referral rewards."
-        label, payload = "Open bot", "welcome"
-    else:
-        text = render(app.settings.get("request_pay_text"), chat=esc(event.chat.title))
-        label, payload = "⭐ Pay with Stars", "buy"
+async def _request_notice(app: App, event: ChatJoinRequest) -> None:
+    text = render(app.settings.get("request_pay_text"), chat=esc(event.chat.title))
+    label, payload = "⭐ Pay with Stars", "buy"
     await messaging.send(app, event.user_chat_id, text, reply_markup=kb.links(
         [(label, f"https://t.me/{app.bot_username}?start={payload}")]))
 

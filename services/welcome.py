@@ -1,10 +1,10 @@
 """Welcome dashboard and reward notifications."""
 from __future__ import annotations
 
-from aiogram.types import InlineKeyboardMarkup
+from aiogram.types import EphemeralMessageParameters, InlineKeyboardMarkup
 
 from keyboards import user as kb
-from services import access, messaging, subscriptions
+from services import access, messaging, subscriptions, users
 from services.context import App
 from services.referrals import Credit
 from utils.text import esc, referral_link, render, share_url
@@ -40,6 +40,38 @@ async def send_dashboard(app: App, user_id: int, chat_id: int | None = None) -> 
     if message is not None:
         await app.db.execute("UPDATE users SET welcomed_at=? WHERE user_id=?", now_ts(), user_id)
     return message is not None
+
+
+async def give_trial(app: App, user_id: int) -> bool:
+    days = app.settings.number("trial_days")
+    if not access.premium_chat_ids(app):
+        return False
+    if await app.db.run(users.is_admin, user_id, app.config.admin_id):
+        return False
+    granted = await app.db.run(subscriptions.grant_trial, user_id, days)
+    if granted:
+        await app.db.run(users.log, user_id, "trial", f"{days} day(s)")
+    return granted
+
+
+async def send_trial_notice(app: App, chat_id: int) -> None:
+    text = render(app.settings.get("trial_text"), days=app.settings.number("trial_days"))
+    buttons = await access.premium_links(app)
+    buttons.append(("▶️ Open bot", f"https://t.me/{app.bot_username}?start=welcome"))
+    await messaging.send(app, chat_id, text, reply_markup=kb.links(buttons))
+
+
+async def group_notice(app: App, chat_id: int, user_id: int, first_name: str) -> None:
+    """A message inside a group that only this member can see (not for channels)."""
+    sub = await app.db.run(subscriptions.get, user_id)
+    text = render(app.settings.get("group_welcome_text"),
+                  first_name=esc(first_name), status=subscriptions.describe(sub))
+    await messaging.send(
+        app, chat_id, text,
+        reply_markup=kb.links(
+            [("Open my dashboard", f"https://t.me/{app.bot_username}?start=welcome")]),
+        ephemeral_message_parameters=EphemeralMessageParameters(receiver_user_id=user_id),
+    )
 
 
 async def announce_milestones(app: App, user_id: int, unlocked: list) -> None:
