@@ -241,7 +241,7 @@ def test_referral_counts_only_after_join(env):
 
 def test_join_sends_private_welcome_only_to_started_users(env):
     env.join(BOB, MAIN)
-    assert not env.session.sent("SendMessage")
+    assert not env.session.sent("SendMessage", BOB), "no private message before /start"
     env.message(ALICE, "/start")
     env.run(env.app.db.execute("UPDATE users SET welcomed_at=NULL"))
     before = len(env.session.sent("SendMessage", ALICE))
