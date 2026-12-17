@@ -24,7 +24,12 @@ class Credit:
 
 
 def register(
-    conn: sqlite3.Connection, referrer_id: int, referred_id: int, is_member: bool | None
+    conn: sqlite3.Connection,
+    referrer_id: int,
+    referred_id: int,
+    is_member: bool | None,
+    *,
+    via_chat_link: bool = False,
 ) -> str:
     """Record a pending claim. Call BEFORE marking the invited user as started.
 
@@ -44,7 +49,10 @@ def register(
     referred = conn.execute(
         "SELECT started_at, member_since FROM users WHERE user_id=?", (referred_id,)
     ).fetchone()
-    if referred is not None and (referred["started_at"] or referred["member_since"]):
+    # For a chat link, "new" means new to the chat; having used the bot is fine.
+    if referred is not None and (
+        referred["member_since"] or (referred["started_at"] and not via_chat_link)
+    ):
         return "not_new"
     if is_member:
         return "already_member"

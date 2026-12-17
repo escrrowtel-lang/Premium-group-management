@@ -20,6 +20,7 @@ ROLES = {
 }
 PREMIUM_ROLES = ("premium_group", "premium_channel")
 LINK_NAME = "premium-bot"
+SHARE_PREFIX = "ref_"
 
 
 def chat_id(app: App, role: str) -> int | None:
@@ -73,6 +74,24 @@ async def invite_link(app: App, role: str) -> str | None:
             await app.settings.set(key, link.invite_link)
             return link.invite_link
     return app.settings.get(ROLES[role][1]) or None
+
+
+async def share_link(app: App, user_id: int, cid: int) -> str | None:
+    """This member's own join-request link to a chat, or None if not possible."""
+    row = await app.db.one(
+        "SELECT link FROM share_links WHERE user_id=? AND chat_id=?", user_id, cid)
+    if row:
+        return row["link"]
+    try:
+        link = await app.bot.create_chat_invite_link(
+            cid, name=f"{SHARE_PREFIX}{user_id}", creates_join_request=True)
+    except TelegramAPIError as exc:
+        log.warning("cannot create share link for %s: %s", cid, exc)
+        return None
+    await app.db.execute(
+        "INSERT OR REPLACE INTO share_links(user_id, chat_id, link) VALUES(?,?,?)",
+        user_id, cid, link.invite_link)
+    return link.invite_link
 
 
 async def premium_links(app: App) -> list[tuple[str, str]]:

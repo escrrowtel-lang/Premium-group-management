@@ -82,6 +82,14 @@ CREATE TABLE IF NOT EXISTS referral_claims (
     seen_absent   INTEGER NOT NULL DEFAULT 0
 );
 
+-- Each member's own share link per chat; its name identifies the sharer.
+CREATE TABLE IF NOT EXISTS share_links (
+    user_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    link    TEXT NOT NULL,
+    PRIMARY KEY (user_id, chat_id)
+);
+
 CREATE TABLE IF NOT EXISTS milestones (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     required_count INTEGER NOT NULL,

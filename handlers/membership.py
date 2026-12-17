@@ -17,7 +17,7 @@ from keyboards import user as kb
 from keyboards.admin import cb, markup
 from services import access, messaging, referrals, users, welcome
 from services.context import App
-from utils.text import esc, render
+from utils.text import esc, parse_ref, render
 from utils.timeutil import DAY, now_ts
 
 log = logging.getLogger(__name__)
@@ -48,19 +48,54 @@ async def _public_prompt(app: App, chat_id: int, first_name: str) -> None:
     app.spawn(delete_later())
 
 
+def _sharer(app: App, link) -> int | None:
+    """Who owns the share link used, if it is one this bot made."""
+    if link is None or link.creator.id != app.bot.id:
+        return None
+    return parse_ref(link.name)
+
+
+async def _share_used(app: App, referrer_id: int, friend) -> None:
+    """A friend asked to join through someone's share link."""
+    s = app.settings
+    if not s.flag("referral_enabled"):
+        return
+
+    def work(conn):
+        users.upsert(conn, friend.id, friend.username, friend.first_name)
+        referrals.register(conn, referrer_id, friend.id, False, via_chat_link=True)
+        if not s.flag("referral_count_on_request"):
+            return None
+        return referrals.confirm(
+            conn, friend.id, s.number("referral_target"), s.number("referral_reward_days"))
+
+    credit = await app.db.run(work)
+    if credit:
+        await welcome.announce_credit(app, credit)
+
+
 async def on_member(event: ChatMemberUpdated, app: App) -> None:
     member = event.new_chat_member.user
-    if member.is_bot or _present(event.old_chat_member) or not _present(event.new_chat_member):
-        return
     role = access.role_of(app, event.chat.id)
-    if role is None:
+    if member.is_bot or role is None:
+        return
+    was, is_now = _present(event.old_chat_member), _present(event.new_chat_member)
+    if was and not is_now:
+        # Remember past members so leaving and rejoining never counts as a share.
+        await app.db.execute(
+            "UPDATE users SET member_since=COALESCE(member_since, ?) WHERE user_id=?",
+            now_ts(), member.id)
+    if was or not is_now:
         return
     s = app.settings
+    referrer = _sharer(app, event.invite_link)
+    if referrer is not None and role != "advanced":
+        await _share_used(app, referrer, member)
 
     def work(conn):
         row = users.upsert(conn, member.id, member.username, member.first_name)
         credit = None
-        if role == "main":
+        if role != "advanced":
             credit = referrals.confirm(
                 conn, member.id, s.number("referral_target"), s.number("referral_reward_days")
             ) if s.flag("referral_enabled") else None
@@ -80,7 +115,7 @@ async def on_member(event: ChatMemberUpdated, app: App) -> None:
     if await welcome.give_trial(app, member.id) and row["started_at"]:
         await welcome.send_trial_notice(app, member.id)
     if event.chat.type in ("group", "supergroup") and s.flag("group_private_welcome"):
-        await welcome.group_notice(app, event.chat.id, member.id, member.first_name)
+        await welcome.group_notice(app, event.chat.id, member.id)
 
     welcomes = role == "main" or (role == "premium_channel" and s.flag("welcome_on_channel_join"))
     if not welcomes or row["is_banned"]:
@@ -88,7 +123,7 @@ async def on_member(event: ChatMemberUpdated, app: App) -> None:
     if row["welcomed_at"] and now_ts() - row["welcomed_at"] < DAY:
         return
     # Telegram only allows a private message to users who started the bot.
-    if row["started_at"] and await welcome.send_dashboard(app, member.id):
+    if row["started_at"] and await welcome.send_dashboard(app, member.id, share_chat=event.chat.id):
         return
     if s.flag("public_prompt_enabled"):
         await _public_prompt(app, event.chat.id, member.first_name)
@@ -108,13 +143,16 @@ async def on_join_request(event: ChatJoinRequest, app: App) -> None:
     user = event.from_user
     row = await app.db.run(users.upsert, user.id, user.username, user.first_name)
     s = app.settings
+    referrer = _sharer(app, event.invite_link)
+    if referrer is not None:
+        await _share_used(app, referrer, user)
     own_link = event.invite_link is not None and event.invite_link.creator.id == app.bot.id
     notify = s.flag("dm_on_request") and not row["is_banned"]
     trial = not row["is_banned"] and await welcome.give_trial(app, user.id)
     try:
         if role == "main":
             if notify:
-                await welcome.send_dashboard(app, user.id, event.user_chat_id)
+                await welcome.send_dashboard(app, user.id, event.user_chat_id, event.chat.id)
                 if trial:
                     await welcome.send_trial_notice(app, event.user_chat_id)
             if s.flag("approve_main_requests") and not row["is_banned"]:

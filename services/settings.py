@@ -43,9 +43,6 @@ _SPECS = [
          "🎁 You have <b>{days} day(s) free</b> access. When it ends, pay with Stars to stay.",
          "html", "welcome", "Free trial message"),
     Spec("group_private_welcome", "1", "bool", "welcome", "Only-you message in groups"),
-    Spec("group_welcome_text",
-         "👋 <b>{first_name}</b>, only you can see this.\n⭐ Subscription: {status}",
-         "html", "welcome", "Only-you group message"),
     Spec("dm_on_request", "1", "bool", "welcome", "DM instantly on join request"),
     Spec("approve_main_requests", "0", "bool", "welcome", "Approve main requests after DM"),
     Spec("request_pay_text",
@@ -65,6 +62,7 @@ _SPECS = [
     Spec("referral_target", "3", "int", "referral", "Referrals per reward", 1, 10000),
     Spec("referral_reward_days", "1", "int", "referral", "Reward days", 1, 3650),
     Spec("share_text", "Join me here and get premium access!", "text", "referral", "Share message"),
+    Spec("referral_count_on_request", "1", "bool", "referral", "Count share when request arrives"),
     Spec("referral_require_membership", "1", "bool", "referral", "Count only after joining main group"),
 
     Spec("fast_url", "", "url", "fast", "Direct link"),

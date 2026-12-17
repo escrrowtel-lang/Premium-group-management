@@ -8,7 +8,7 @@ from aiogram.types import CallbackQuery, Message
 from keyboards import user as kb
 from services import access, milestones, referrals, subscriptions, users, welcome
 from services.context import App
-from utils.text import esc, parse_ref, referral_link, share_url
+from utils.text import esc, parse_ref
 from utils.timeutil import now_ts
 
 
@@ -97,10 +97,9 @@ async def status(message: Message, app: App) -> None:
     user_id = message.from_user.id
     await handle_referral(app, user_id, None)
     await welcome.announce_milestones(app, user_id, await app.db.run(milestones.unlock, user_id))
-    link = referral_link(app.bot_username, user_id)
     buttons = []
     if app.settings.flag("referral_enabled"):
-        buttons.append(("📤 Share my link", share_url(link, app.settings.get("share_text"))))
+        buttons.append(("📤 Share my link", await welcome.share_target(app, user_id)))
     sub = await app.db.run(subscriptions.get, user_id)
     if subscriptions.is_active(sub):
         buttons += await access.premium_links(app)
@@ -113,7 +112,7 @@ async def status(message: Message, app: App) -> None:
             if url:
                 buttons.append(("🏆 Advanced Group", url))
     await message.answer(
-        f"{await status_text(app, user_id)}\n\nYour link:\n<code>{link}</code>",
+        await status_text(app, user_id),
         reply_markup=kb.links(buttons),
     )
 

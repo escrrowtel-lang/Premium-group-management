@@ -112,13 +112,20 @@ if they never had a subscription (Welcome Editor, 0 turns it off). Premium
 requests made through the bot's link are then approved, and the user is removed
 when the day ends unless they paid.
 
-In groups the bot also posts a message only the new member can see. Telegram does
+In groups the bot also posts the full welcome dashboard, visible only to the new
+member. Its payment button opens the Stars sheet right there. Telegram does
 not offer this in channels, where only the private message applies.
 
 The **Advanced group** uses only the static link you set. The bot never creates a
 link for it and never approves or declines its join requests.
 
 ### Referrals
+**Share** sends the member's own join-request link to the group or channel they
+are in (the bot needs *Invite users via link*). A friend's join request through
+that link counts for the sharer; turn **Count share when request arrives** off to
+count only after approval. Without that permission the bot link is shared instead.
+The rules below describe the bot link.
+
 A referral counts once, when all of these hold:
 - the invited account is new to the bot and was not already in the main group;
 - it is not the referrer;

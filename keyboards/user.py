@@ -22,9 +22,15 @@ def links(items: list[tuple[str, str]]) -> InlineKeyboardMarkup | None:
     return markup([[link(text, url)] for text, url in items])
 
 
-def welcome(s: Settings, share: str, start_url: str | None = None) -> InlineKeyboardMarkup | None:
-    """``start_url`` is set for people who never pressed Start: buttons then
-    open the bot, which Telegram requires before it lets us message them later."""
+def welcome(
+    s: Settings,
+    share: str,
+    start_url: str | None = None,
+    pay_links: list[tuple[str, str]] | None = None,
+) -> InlineKeyboardMarkup | None:
+    """``start_url``: the user never pressed Start, so buttons open the bot.
+    ``pay_links``: (label, invoice URL) pairs that open payment in place; used in
+    groups, where a button must never post anything publicly."""
 
     def action(text: str, data: str, payload: str) -> Button:
         return link(text, f"{start_url}{payload}") if start_url else cb(text, data)
@@ -36,10 +42,12 @@ def welcome(s: Settings, share: str, start_url: str | None = None) -> InlineKeyb
         url, title = s.get("fast_url"), s.get("btn_fast_text")
         rows.append([link(title, url) if url else action(title, "u:fast", "welcome")])
     if s.flag("btn_pay_enabled") and s.flag("payments_enabled"):
-        rows.append([action(s.get("btn_pay_text"), "u:buy", "buy")])
+        if pay_links is None:
+            rows.append([action(s.get("btn_pay_text"), "u:buy", "buy")])
+        else:
+            rows += [[link(text, url)] for text, url in pay_links]
     if s.flag("btn_custom_enabled"):
-        url = s.get("custom_url")
-        title = s.get("btn_custom_text")
+        url, title = s.get("custom_url"), s.get("btn_custom_text")
         rows.append([link(title, url) if url else action(title, "u:custom", "welcome")])
     return markup(rows)
 

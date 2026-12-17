@@ -1,17 +1,55 @@
 """Welcome dashboard and reward notifications."""
 from __future__ import annotations
 
-from aiogram.types import EphemeralMessageParameters, InlineKeyboardMarkup
+import logging
+
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import EphemeralMessageParameters, InlineKeyboardMarkup, LabeledPrice
 
 from keyboards import user as kb
-from services import access, messaging, subscriptions, users
+from services import access, messaging, payments, subscriptions, users
 from services.context import App
 from services.referrals import Credit
 from utils.text import esc, referral_link, render, share_url
 from utils.timeutil import now_ts
 
 
-async def build(app: App, user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+log = logging.getLogger(__name__)
+
+
+async def share_target(app: App, user_id: int, chat_id: int | None = None) -> str:
+    """The share-sheet URL: the chat's own link if possible, else the bot link."""
+    cid = chat_id if chat_id is not None else access.chat_id(app, "main")
+    link = await access.share_link(app, user_id, cid) if cid is not None else None
+    link = link or referral_link(app.bot_username, user_id)
+    return share_url(link, app.settings.get("share_text"))
+
+
+async def invoice_links(app: App, user_id: int) -> list[tuple[str, str]]:
+    """Payment links that open the Stars sheet directly, without pressing Start."""
+    plans = await app.db.all("SELECT * FROM plans WHERE enabled=1 ORDER BY days=0, days")
+    items = []
+    for plan in plans:
+        try:
+            url = await app.bot.create_invoice_link(
+                title=app.settings.get("invoice_title")[:32],
+                description=render(
+                    app.settings.get("invoice_description"), plan=plan["title"])[:255],
+                payload=payments.Order(user_id, plan["id"], plan["days"], plan["stars"]).payload(),
+                currency=payments.CURRENCY,
+                prices=[LabeledPrice(label=plan["title"], amount=plan["stars"])],
+                provider_token="",
+            )
+        except TelegramAPIError as exc:
+            log.warning("cannot create invoice link: %s", exc)
+            continue
+        items.append((f"{app.settings.get('btn_pay_text')} · {plan['title']} {plan['stars']}⭐", url))
+    return items
+
+
+async def build(
+    app: App, user_id: int, chat_id: int | None = None, in_group: bool = False
+) -> tuple[str, InlineKeyboardMarkup]:
     def load(conn):
         return (
             conn.execute("SELECT * FROM users WHERE user_id=?", (user_id,)).fetchone(),
@@ -29,13 +67,18 @@ async def build(app: App, user_id: int) -> tuple[str, InlineKeyboardMarkup]:
         reward_days=s.number("referral_reward_days"),
         total_referrals=user["referral_total"],
     )
-    share = share_url(referral_link(app.bot_username, user_id), s.get("share_text"))
-    start_url = None if user["started_at"] else f"https://t.me/{app.bot_username}?start="
-    return text, kb.welcome(s, share, start_url)
+    share = await share_target(app, user_id, chat_id)
+    start_url = None
+    if in_group or not user["started_at"]:
+        start_url = f"https://t.me/{app.bot_username}?start="
+    pay_links = await invoice_links(app, user_id) if in_group else None
+    return text, kb.welcome(s, share, start_url, pay_links)
 
 
-async def send_dashboard(app: App, user_id: int, chat_id: int | None = None) -> bool:
-    text, markup = await build(app, user_id)
+async def send_dashboard(
+    app: App, user_id: int, chat_id: int | None = None, share_chat: int | None = None
+) -> bool:
+    text, markup = await build(app, user_id, share_chat)
     message = await messaging.send(app, chat_id or user_id, text, reply_markup=markup)
     if message is not None:
         await app.db.execute("UPDATE users SET welcomed_at=? WHERE user_id=?", now_ts(), user_id)
@@ -61,15 +104,11 @@ async def send_trial_notice(app: App, chat_id: int) -> None:
     await messaging.send(app, chat_id, text, reply_markup=kb.links(buttons))
 
 
-async def group_notice(app: App, chat_id: int, user_id: int, first_name: str) -> None:
-    """A message inside a group that only this member can see (not for channels)."""
-    sub = await app.db.run(subscriptions.get, user_id)
-    text = render(app.settings.get("group_welcome_text"),
-                  first_name=esc(first_name), status=subscriptions.describe(sub))
+async def group_notice(app: App, chat_id: int, user_id: int) -> None:
+    """The full dashboard inside a group, visible only to this member."""
+    text, markup = await build(app, user_id, chat_id, in_group=True)
     await messaging.send(
-        app, chat_id, text,
-        reply_markup=kb.links(
-            [("Open my dashboard", f"https://t.me/{app.bot_username}?start=welcome")]),
+        app, chat_id, text, reply_markup=markup,
         ephemeral_message_parameters=EphemeralMessageParameters(receiver_user_id=user_id),
     )
 

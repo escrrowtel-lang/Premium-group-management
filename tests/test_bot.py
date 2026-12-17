@@ -48,7 +48,7 @@ class FakeSession(BaseSession):
             status = self.members.get((int(method.chat_id), method.user_id), "left")
             result = {"status": status, "user": tg_user(method.user_id)}
         elif name == "CreateChatInviteLink":
-            result = {"invite_link": f"https://t.me/+link{abs(int(method.chat_id))}",
+            result = {"invite_link": f"https://t.me/+{abs(int(method.chat_id))}{method.name}",
                       "creator": tg_user(BOT_ID), "creates_join_request": True,
                       "is_primary": False, "is_revoked": False}
         elif name == "GetChat":
@@ -57,6 +57,8 @@ class FakeSession(BaseSession):
                       "accepted_gift_types": {"unlimited_gifts": False, "limited_gifts": False,
                                               "unique_gifts": False, "premium_subscription": False,
                                               "gifts_from_channels": False}}
+        elif name == "CreateInvoiceLink":
+            result = "https://t.me/$invoice"
         elif name == "GetStarTransactions":
             result = {"transactions": []}
         elif name == "GetMyStarBalance":
@@ -120,11 +122,12 @@ class Env:
             "old_chat_member": {"status": "left", "user": tg_user(uid)},
             "new_chat_member": {"status": "member", "user": tg_user(uid)}})
 
-    def join_request(self, uid, chat_id, creator=BOT_ID):
+    def join_request(self, uid, chat_id, creator=BOT_ID, name=None):
         self.feed(chat_join_request={
             "chat": {"id": chat_id, "type": "supergroup", "title": "G"},
             "from": tg_user(uid), "user_chat_id": uid, "date": 0,
             "invite_link": {"invite_link": "https://t.me/+x", "creator": tg_user(creator),
+                            "name": name,
                             "creates_join_request": True, "is_primary": False,
                             "is_revoked": False}})
 
@@ -363,3 +366,32 @@ def test_fast_access_opens_the_link_directly_without_payment(env):
     last = env.session.sent("SendMessage", ALICE)[-1]
     assert last.reply_markup.inline_keyboard[0][0].url == link
     assert not env.session.sent("SendInvoice")
+
+
+def test_group_message_has_full_dashboard_with_in_place_payment(env):
+    env.join(BOB, MAIN)
+    notice = env.session.sent("SendMessage", MAIN)[0]
+    buttons = [b for row in notice.reply_markup.inline_keyboard for b in row]
+    assert len(buttons) == 4
+    assert "ref_1002" in buttons[0].url, "share sends this group's own link"
+    assert buttons[2].url == "https://t.me/$invoice"
+    assert env.session.sent("CreateInvoiceLink")[0].payload.startswith(f"sub|{BOB}|")
+
+
+def test_share_counts_once_when_friend_requests_through_the_link(env):
+    env.message(ALICE, "/start")
+    for _ in range(2):
+        env.join_request(BOB, MAIN, name=f"ref_{ALICE}")
+    env.join(BOB, MAIN)
+    assert env.one("SELECT referral_total FROM users WHERE user_id=?", ALICE)[0] == 1
+
+
+def test_share_can_wait_for_approval_and_forged_links_are_ignored(env):
+    env.run(env.app.settings.set("referral_count_on_request", "0"))
+    env.message(ALICE, "/start")
+    env.join_request(BOB, MAIN, creator=ADMIN, name=f"ref_{ALICE}")
+    assert env.one("SELECT COUNT(*) FROM referral_claims")[0] == 0
+    env.join_request(BOB, MAIN, name=f"ref_{ALICE}")
+    assert env.one("SELECT referral_total FROM users WHERE user_id=?", ALICE)[0] == 0
+    env.join(BOB, MAIN)
+    assert env.one("SELECT referral_total FROM users WHERE user_id=?", ALICE)[0] == 1
