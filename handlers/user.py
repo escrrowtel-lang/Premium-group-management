@@ -119,23 +119,14 @@ async def status(message: Message, app: App) -> None:
 
 
 async def fast_access(query: CallbackQuery, app: App) -> None:
-    s = app.settings
-    mode = s.get("fast_mode")
-    sub = await app.db.run(subscriptions.get, query.from_user.id)
-    if (mode == "premium" or s.flag("fast_require_sub")) and not subscriptions.is_active(sub):
-        await query.message.answer("🔒 Fast Access needs an active subscription.",
-                                   reply_markup=kb.renew())
+    """Only reached from old messages or before a link is set: never charges."""
+    url = app.settings.get("fast_url")
+    if url:
+        await query.message.answer("Here is your link:", reply_markup=kb.links(
+            [(app.settings.get("btn_fast_text"), url)]))
+        await query.answer()
     else:
-        buttons = []
-        if mode == "premium":
-            buttons = await access.premium_links(app)
-        elif mode == "link" and s.get("fast_url"):
-            buttons = [("⚡ Open", s.get("fast_url"))]
-        text = s.get("fast_instructions")
-        if mode != "text" and not buttons:
-            text += "\n\n<i>No destination has been configured yet.</i>"
-        await query.message.answer(text, reply_markup=kb.links(buttons))
-    await query.answer()
+        await query.answer("This link isn't set up yet.", show_alert=True)
 
 
 async def custom_unset(query: CallbackQuery, app: App) -> None:

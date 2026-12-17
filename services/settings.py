@@ -67,10 +67,7 @@ _SPECS = [
     Spec("share_text", "Join me here and get premium access!", "text", "referral", "Share message"),
     Spec("referral_require_membership", "1", "bool", "referral", "Count only after joining main group"),
 
-    Spec("fast_mode", "premium", "choice", "fast", "Behaviour", choices=("premium", "link", "text")),
-    Spec("fast_url", "", "url", "fast", "Destination link (link mode)"),
-    Spec("fast_instructions", "⚡ Here is your fast access.", "html", "fast", "Instructions"),
-    Spec("fast_require_sub", "0", "bool", "fast", "Link/text needs subscription"),
+    Spec("fast_url", "", "url", "fast", "Direct link"),
 
     Spec("custom_url", "", "url", "custom", "Destination link"),
 

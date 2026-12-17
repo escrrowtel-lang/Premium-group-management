@@ -351,3 +351,15 @@ def test_advanced_requests_are_never_decided(env):
     assert not env.session.sent("ApproveChatJoinRequest")
     assert not env.session.sent("DeclineChatJoinRequest")
     assert not env.session.sent("CreateChatInviteLink")
+
+
+def test_fast_access_opens_the_link_directly_without_payment(env):
+    link = "https://t.me/+monthlygroup"
+    env.run(env.app.settings.set("fast_url", link))
+    env.message(ALICE, "/start")
+    rows = env.session.sent("SendMessage", ALICE)[0].reply_markup.inline_keyboard
+    assert rows[1][0].url == link
+    env.tap(ALICE, "u:fast")  # a button on an older message
+    last = env.session.sent("SendMessage", ALICE)[-1]
+    assert last.reply_markup.inline_keyboard[0][0].url == link
+    assert not env.session.sent("SendInvoice")

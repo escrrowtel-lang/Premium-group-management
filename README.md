@@ -74,7 +74,9 @@ docker run -d --restart unless-stopped --env-file .env -v premiumbot-data:/app/d
 3. Set the **Main group invite link**.
 4. Check prices under **Subscriptions**. Only *1 Day = 15 Stars* is enabled at
    first; 7 days, 30 days and Lifetime are there with suggested prices, disabled.
-5. Set the **Custom Link** and **Fast Access** behaviour.
+5. Set the **Custom Link** and **Fast Access** links. Fast Access opens your link
+   directly: the bot asks for no payment there. If it is a Telegram Stars monthly
+   subscription link, do not also set that chat as a Premium group or channel.
 6. Set your `/paysupport` and `/terms` texts under **Bot Settings**.
 
 ## How it works

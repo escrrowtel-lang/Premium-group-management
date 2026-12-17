@@ -33,7 +33,8 @@ def welcome(s: Settings, share: str, start_url: str | None = None) -> InlineKeyb
     if s.flag("btn_share_enabled") and s.flag("referral_enabled"):
         rows.append([link(s.get("btn_share_text"), share)])
     if s.flag("btn_fast_enabled"):
-        rows.append([action(s.get("btn_fast_text"), "u:fast", "welcome")])
+        url, title = s.get("fast_url"), s.get("btn_fast_text")
+        rows.append([link(title, url) if url else action(title, "u:fast", "welcome")])
     if s.flag("btn_pay_enabled") and s.flag("payments_enabled"):
         rows.append([action(s.get("btn_pay_text"), "u:buy", "buy")])
     if s.flag("btn_custom_enabled"):

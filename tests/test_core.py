@@ -255,7 +255,7 @@ def test_setting_validation():
     assert validate(SPECS["reminder_hours"], "1, 24") == "24,1"
     for key, bad in [("referral_target", "0"), ("custom_url", "javascript:alert(1)"),
                      ("main_chat_id", "hello"), ("btn_share_text", "x" * 61),
-                     ("fast_mode", "nope")]:
+                     ("fast_url", "nope")]:
         with pytest.raises(validators.Invalid):
             validate(SPECS[key], bad)
 
