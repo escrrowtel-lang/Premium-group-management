@@ -22,36 +22,36 @@ PERMISSIONS = (
     "<b>Make this bot an administrator</b> in every configured chat:\n"
     "• Main group/channel: admin with <i>Invite users via link</i> (needed for "
     "join requests); add <i>Ban users</i> if bans should apply there.\n"
-    "• Premium group/channel: <i>Invite users via link</i> and "
+    "• Paid channels and the Advanced group: <i>Invite users via link</i> and "
     "<i>Ban users</i>.\n"
     "• To post onboarding prompts in a channel: <i>Post messages</i>.\n"
-    "Your auto-accept bot should not handle the premium or advanced chats, or it "
+    "Your auto-accept bot should not handle paid channels or the advanced group, or it "
     "would approve people who have not paid."
 )
 
 
+async def chat_line(app: App, label: str, cid: int | None, needs_ban: bool) -> str:
+    if cid is None:
+        return f"▫️ {label}: no chat set"
+    try:
+        me = await app.bot.get_chat_member(cid, app.bot.id)
+    except TelegramAPIError:
+        return f"❌ {label}: bot cannot access <code>{cid}</code>"
+    if me.status != "administrator":
+        return f"❌ {label}: bot is not an admin"
+    missing = []
+    if not getattr(me, "can_invite_users", False):
+        missing.append("Invite users")
+    if needs_ban and not getattr(me, "can_restrict_members", False):
+        missing.append("Ban users")
+    return f"⚠️ {label}: missing {', '.join(missing)}" if missing else f"✅ {label}: ready"
+
+
 async def chat_report(app: App) -> str:
-    lines = []
-    for role, (_, _, label) in access.ROLES.items():
-        cid = access.chat_id(app, role)
-        if cid is None:
-            lines.append(f"▫️ {label}: not set")
-            continue
-        try:
-            me = await app.bot.get_chat_member(cid, app.bot.id)
-        except TelegramAPIError:
-            lines.append(f"❌ {label}: bot cannot access <code>{cid}</code>")
-            continue
-        if me.status != "administrator":
-            lines.append(f"❌ {label}: bot is not an admin")
-            continue
-        missing = []
-        if not getattr(me, "can_invite_users", False):
-            missing.append("Invite users")
-        if role != "main":
-            if not getattr(me, "can_restrict_members", False):
-                missing.append("Ban users")
-        lines.append(f"⚠️ {label}: missing {', '.join(missing)}" if missing else f"✅ {label}: ready")
+    lines = [await chat_line(app, label, access.chat_id(app, role), role != "main")
+             for role, (_, _, label) in access.ROLES.items()]
+    for channel in await app.db.all("SELECT * FROM channels ORDER BY id"):
+        lines.append(await chat_line(app, f"📺 {esc(channel['title'])}", channel["chat_id"], True))
     return "\n".join(lines)
 
 
@@ -147,6 +147,22 @@ async def save_setting(message: Message, app: App, data: dict) -> str:
 
 async def assign_role(query: CallbackQuery, app: App) -> None:
     _, _, role, cid = query.data.split(":")
+    if role == "channel":
+        existing = await app.db.one("SELECT id FROM channels WHERE chat_id=?", int(cid))
+        if existing is not None:
+            await show(query, "That chat is already a paid channel.",
+                       [[cb("Open channel", f"a:c:view:{existing['id']}")], akb.back()])
+            return
+        try:
+            title = (await app.bot.get_chat(int(cid))).title or "Paid channel"
+        except TelegramAPIError:
+            title = "Paid channel"
+        new_id = await app.db.run(lambda c: c.execute(
+            "INSERT INTO channels(title, chat_id) VALUES(?,?)", (title[:60], int(cid))).lastrowid)
+        await show(query, f"✅ Added <b>{esc(title)}</b> as a paid channel.\nOpen it to set the "
+                          f"description, free trial and plans.\n\n{await chat_report(app)}",
+                   [[cb("Open channel", f"a:c:view:{new_id}")], akb.back()])
+        return
     await app.settings.set(access.ROLES[role][0], cid)
     await show(query, f"✅ Saved as {access.ROLES[role][2]}.\n\n{await chat_report(app)}",
                [akb.back()])
@@ -164,8 +180,8 @@ async def dashboard(query: CallbackQuery, app: App) -> None:
     warnings = []
     if access.chat_id(app, "main") is None:
         warnings.append("Set the Main group: joins and referrals can't be verified yet.")
-    if not access.premium_chat_ids(app):
-        warnings.append("Set a Premium group or channel.")
+    if not await access.channel_chat_ids(app):
+        warnings.append("Add a paid channel under Subscriptions.")
     text = (
         "<b>📊 Dashboard</b>\n"
         f"👤 Users: {s['users']} (+{s['new_24h']} today)\n"
@@ -183,7 +199,7 @@ async def statistics(query: CallbackQuery, app: App) -> None:
         "<b>📈 Statistics</b>\n\n<b>Users</b>\n"
         f"Total: {s['users']}\nStarted the bot: {s['started']}\nNew (24h): {s['new_24h']}\n"
         f"Banned: {s['banned']}\nBlocked the bot: {s['blocked']}\n\n<b>Subscriptions</b>\n"
-        f"Active: {s['active']}\nLifetime: {s['lifetime']}\nPending removals: {s['removal_queue']}"
+        f"Active: {s['active']}\nLifetime: {s['lifetime']}\nChannel subscribers: {s['channel_active']}\nPending removals: {s['removal_queue']}"
         "\n\n<b>Referrals</b>\n"
         f"Successful: {s['referrals']}\nPending: {s['pending_referrals']}\n"
         f"Referrers: {s['referrers']}\nDays awarded: {s['referral_days']}\n"

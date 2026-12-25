@@ -22,14 +22,20 @@ async def card(app: App, user_id: int) -> tuple[str, list]:
         spent = conn.execute(
             "SELECT COALESCE(SUM(stars),0), COUNT(*) FROM payments "
             "WHERE user_id=? AND status!='refunded'", (user_id,)).fetchone()
-        return user, sub, spent
+        held = conn.execute(
+            "SELECT s.*, c.title FROM channel_subs s JOIN channels c ON c.id=s.channel_id "
+            "WHERE s.user_id=?", (user_id,)).fetchall()
+        return user, sub, spent, held
 
-    user, sub, spent = await app.db.run(load)
+    user, sub, spent, held = await app.db.run(load)
+    extra = "".join(
+        f"📺 {esc(h['title'])}: {subscriptions.describe(h)}"
+        f"{' (trial)' if h['is_trial'] else ''}\n" for h in held)
     name = f"@{esc(user['username'])}" if user["username"] else "—"
     text = (
         f"<b>{esc(user['first_name']) or 'User'}</b>\nID: <code>{user_id}</code>\n"
         f"Username: {name}\nJoined bot: {fmt_ts(user['started_at'])}\n"
-        f"Subscription: {subscriptions.describe(sub)}\n"
+        f"All-access: {subscriptions.describe(sub)}\n{extra}"
         f"Referral balance: {user['referral_total']} total, {user['referral_progress']} toward "
         f"next reward, {user['referral_days']} days earned\n"
         f"Stars spent: {spent[0]} ({spent[1]} purchases)\n"
@@ -104,6 +110,8 @@ async def operate(query: CallbackQuery, state: FSMContext, app: App) -> None:
             users.log(conn, user_id, f"admin_{op}", f"by {query.from_user.id}")
 
         await app.db.run(work)
+        if op == "life":
+            await access.approve_pending(app, user_id)
     await show(query, *await card(app, user_id))
 
 
@@ -122,6 +130,8 @@ async def change_days(message: Message, app: App, data: dict) -> str:
         return subscriptions.get(conn, user_id)
 
     sub = await app.db.run(work)
+    if op == "add":
+        await access.approve_pending(app, user_id)
     return f"✅ Updated.\n{subscriptions.describe(sub)}"
 
 

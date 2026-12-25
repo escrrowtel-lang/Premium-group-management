@@ -6,7 +6,7 @@ import logging
 from aiogram.exceptions import TelegramAPIError
 
 from keyboards import user as kb
-from services import access, messaging, payments, subscriptions
+from services import access, channels, messaging, payments, subscriptions
 from services.context import App
 from utils.text import esc
 
@@ -21,15 +21,30 @@ async def balance(app: App) -> int | None:
         return None
 
 
-async def payment_done(app: App, user_id: int, result: str, stars: int) -> None:
+async def payment_done(
+    app: App, user_id: int, result: str, stars: int, payload: str = ""
+) -> None:
     if result == "applied":
-        sub = await app.db.run(subscriptions.get, user_id)
+        order = payments.Order.parse(payload)
+        cid = order.channel_id if order else 0
+
+        def load(conn):
+            if cid:
+                return channels.get(conn, cid), channels.sub(conn, user_id, cid)
+            return None, subscriptions.get(conn, user_id)
+
+        channel, sub = await app.db.run(load)
+        await access.approve_pending(app, user_id)  # the join request they already sent
+        links = await access.channel_links(app, [channel]) if channel \
+            else await access.premium_links(app)
+        name = esc(channel["title"]) if channel else "All access"
         await messaging.send(
             app, user_id,
-            f"✅ Payment received.\n{subscriptions.describe(sub)}",
-            reply_markup=kb.links(await access.premium_links(app)),
+            f"✅ Payment received.\n{name}: {subscriptions.describe(sub)}",
+            reply_markup=kb.links(links),
         )
-        await messaging.notify_admins(app, f"⭐ {stars} Stars from <code>{user_id}</code>")
+        await messaging.notify_admins(
+            app, f"⭐ {stars} Stars from <code>{user_id}</code> · {name}")
     elif result == "unmatched":
         await messaging.send(
             app, user_id, "Your payment was received but needs a manual check. See /paysupport."
@@ -81,7 +96,7 @@ async def reconcile(app: App) -> int:
                 )
                 if result != "duplicate":
                     applied += 1
-                    await payment_done(app, source.user.id, result, tx.amount)
+                    await payment_done(app, source.user.id, result, tx.amount, source.invoice_payload)
             elif receiver is not None and receiver.type == "user":
                 await app.db.run(payments.mark_refunded, tx.id)
         offset += len(page)

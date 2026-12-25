@@ -56,5 +56,10 @@ def plans(rows) -> InlineKeyboardMarkup | None:
     return markup([[cb(f"{p['title']} — {p['stars']} ⭐", f"u:plan:{p['id']}")] for p in rows])
 
 
+def buy(channel_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[cb("⭐ Buy access", f"u:ch:{channel_id}")]])
+
+
 def renew() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[cb("⭐ Renew", "u:buy")]])

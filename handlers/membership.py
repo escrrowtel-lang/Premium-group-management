@@ -15,7 +15,7 @@ from aiogram.types import ChatJoinRequest, ChatMemberUpdated
 
 from keyboards import user as kb
 from keyboards.admin import cb, markup
-from services import access, messaging, referrals, users, welcome
+from services import access, channels, messaging, referrals, users, welcome
 from services.context import App
 from utils.text import esc, parse_ref, render
 from utils.timeutil import DAY, now_ts
@@ -76,7 +76,7 @@ async def _share_used(app: App, referrer_id: int, friend) -> None:
 
 async def on_member(event: ChatMemberUpdated, app: App) -> None:
     member = event.new_chat_member.user
-    role = access.role_of(app, event.chat.id)
+    role, channel = await access.classify(app, event.chat.id)
     if member.is_bot or role is None:
         return
     was, is_now = _present(event.old_chat_member), _present(event.new_chat_member)
@@ -112,13 +112,18 @@ async def on_member(event: ChatMemberUpdated, app: App) -> None:
 
     if role == "advanced" or row["is_banned"]:
         return
+    if role == "channel":
+        minutes = await app.db.run(channels.trial_claim, member.id, channel["id"])
+        if minutes:
+            await welcome.send_channel_trial_notice(app, member.id, channel, minutes)
     if await welcome.give_trial(app, member.id) and row["started_at"]:
         await welcome.send_trial_notice(app, member.id)
     if event.chat.type in ("group", "supergroup") and s.flag("group_private_welcome"):
         await welcome.group_notice(app, event.chat.id, member.id)
 
-    welcomes = role == "main" or (role == "premium_channel" and s.flag("welcome_on_channel_join"))
-    if not welcomes or row["is_banned"]:
+    welcomes = role == "main" or (
+        role == "channel" and event.chat.type == "channel" and s.flag("welcome_on_channel_join"))
+    if not welcomes:
         return
     if row["welcomed_at"] and now_ts() - row["welcomed_at"] < DAY:
         return
@@ -130,14 +135,15 @@ async def on_member(event: ChatMemberUpdated, app: App) -> None:
 
 
 async def on_join_request(event: ChatJoinRequest, app: App) -> None:
-    """Message the requester at once, then approve or decline where we should.
+    """Message the requester at once, then approve where they are entitled.
 
     Telegram lets a bot write to ``user_chat_id`` for 5 minutes, only while the
-    request is still pending, so the message must go out before any decision.
-    Premium requests are decided only for this bot's own links. Advanced group
-    requests are never touched: the admin handles them.
+    request is still pending, so the message goes out before any decision.
+    Paid-channel requests are decided only for this bot's own links. Someone who
+    has not paid is left pending and approved automatically after payment.
+    Advanced group requests are never touched: the admin handles them.
     """
-    role = access.role_of(app, event.chat.id)
+    role, channel = await access.classify(app, event.chat.id)
     if role in (None, "advanced"):
         return
     user = event.from_user
@@ -147,35 +153,41 @@ async def on_join_request(event: ChatJoinRequest, app: App) -> None:
     if referrer is not None:
         await _share_used(app, referrer, user)
     own_link = event.invite_link is not None and event.invite_link.creator.id == app.bot.id
-    notify = s.flag("dm_on_request") and not row["is_banned"]
-    trial = not row["is_banned"] and await welcome.give_trial(app, user.id)
+    banned = bool(row["is_banned"])
+    notify = s.flag("dm_on_request") and not banned
+    trial = not banned and await welcome.give_trial(app, user.id)
+    minutes = None
+    if role == "channel" and own_link and not banned:
+        minutes = await app.db.run(channels.trial_claim, user.id, channel["id"])
     try:
         if role == "main":
             if notify:
                 await welcome.send_dashboard(app, user.id, event.user_chat_id, event.chat.id)
                 if trial:
                     await welcome.send_trial_notice(app, event.user_chat_id)
-            if s.flag("approve_main_requests") and not row["is_banned"]:
+            if s.flag("approve_main_requests") and not banned:
                 await app.bot.approve_chat_join_request(event.chat.id, user.id)
-        elif await access.entitled(app, user.id, role):
-            if trial and notify:
+        elif banned:
+            if own_link:
+                await app.bot.decline_chat_join_request(event.chat.id, user.id)
+        elif await access.entitled_channel(app, user.id, channel["id"]):
+            if minutes:
+                await welcome.send_channel_trial_notice(
+                    app, event.user_chat_id, channel, minutes)
+            elif trial and notify:
                 await welcome.send_trial_notice(app, event.user_chat_id)
             if own_link:
                 await app.bot.approve_chat_join_request(event.chat.id, user.id)
-        else:
-            if notify:
-                await _request_notice(app, event)
-            if own_link:
-                await app.bot.decline_chat_join_request(event.chat.id, user.id)
+        elif notify:
+            await _request_notice(app, event, channel)
     except TelegramAPIError as exc:
         log.warning("join request in %s failed: %s", event.chat.id, exc)
 
 
-async def _request_notice(app: App, event: ChatJoinRequest) -> None:
-    text = render(app.settings.get("request_pay_text"), chat=esc(event.chat.title))
-    label, payload = "⭐ Pay with Stars", "buy"
+async def _request_notice(app: App, event: ChatJoinRequest, channel) -> None:
+    text = render(app.settings.get("request_pay_text"), chat=esc(channel["title"]))
     await messaging.send(app, event.user_chat_id, text, reply_markup=kb.links(
-        [(label, f"https://t.me/{app.bot_username}?start={payload}")]))
+        [("⭐ Buy access", f"https://t.me/{app.bot_username}?start=ch_{channel['id']}")]))
 
 
 async def on_bot_status(event: ChatMemberUpdated, app: App) -> None:
@@ -188,8 +200,9 @@ async def on_bot_status(event: ChatMemberUpdated, app: App) -> None:
         return
     if not await app.db.run(users.is_admin, event.from_user.id, app.config.admin_id):
         return
-    rows = [[cb(f"Use as {label}", f"a:role:{role}:{chat.id}")]
-            for role, (_, _, label) in access.ROLES.items()]
+    rows = [[cb("Use as new Paid channel", f"a:role:channel:{chat.id}")]]
+    rows += [[cb(f"Use as {label}", f"a:role:{role}:{chat.id}")]
+             for role, (_, _, label) in access.ROLES.items()]
     await messaging.send(
         app, event.from_user.id,
         f"I am now an admin in <b>{esc(chat.title)}</b> (<code>{chat.id}</code>).\n"

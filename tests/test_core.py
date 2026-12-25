@@ -264,3 +264,99 @@ def test_template_and_log_redaction():
     assert render("{first_name} {unknown} {", first_name="A") == "A {unknown} {"
     token = "123456789:" + "A" * 35
     assert token not in redact(f"https://api.telegram.org/bot{token}/getMe")
+
+
+# ---- paid channels ------------------------------------------------------
+from services import channels  # noqa: E402
+
+
+def add_channel(run, minutes=5):
+    return run(lambda c: c.execute(
+        "INSERT INTO channels(title, chat_id, trial_minutes) VALUES('VIP', -100, ?)",
+        (minutes,)).lastrowid)
+
+
+def test_channel_subscriptions_are_separate_and_all_access_covers_all(run):
+    make_user(run, 1)
+    a, b = add_channel(run), add_channel(run)
+    run(lambda c: c.execute("UPDATE channels SET chat_id=-200 WHERE id=?", (b,)))
+    run(channels.add_days, 1, a, 7, NOW)
+    assert run(channels.entitled, 1, a, NOW + DAY)
+    assert not run(channels.entitled, 1, b, NOW + DAY)
+    run(subscriptions.add_days, 1, 1, NOW)
+    assert run(channels.entitled, 1, b, NOW + 1)
+    assert not run(channels.entitled, 1, b, NOW + 2 * DAY)
+
+
+def test_channel_expiry_queues_removal_and_skips_all_access_holders(run):
+    make_user(run, 1)
+    make_user(run, 2)
+    ch = add_channel(run)
+    run(channels.add_days, 1, ch, 1, NOW)
+    run(channels.add_days, 2, ch, 1, NOW)
+    run(subscriptions.add_days, 2, 30, NOW)
+    assert run(channels.expire_due, True, NOW + DAY - 1) == []
+    assert run(channels.expire_due, True, NOW + DAY) == [(1, ch, False, "VIP")]
+    queue = run(lambda c: c.execute("SELECT user_id, chat_id FROM removals").fetchall())
+    assert {(r[0], r[1]) for r in queue} == {(1, -100), (2, -100)}
+    assert run(channels.entitled_chat, 2, -100, NOW + DAY)  # the removal job will skip him
+    run(channels.add_days, 1, ch, 1, NOW + DAY)
+    assert run(lambda c: c.execute("SELECT COUNT(*) FROM removals WHERE user_id=1").fetchone()[0]) == 0
+
+
+def test_trial_rules(run):
+    make_user(run, 1)
+    ch = add_channel(run, minutes=2)
+    assert run(channels.trial_claim, 1, ch, NOW) is None, "needs a request first"
+    assert run(channels.trial_request, 1, ch, NOW) == "ok"
+    assert run(channels.trial_claim, 1, ch, NOW + 10) == 2
+    sub = run(channels.sub, 1, ch)
+    assert sub["expires_at"] == NOW + 10 + 120 and sub["is_trial"] == 1
+    assert run(channels.trial_request, 1, ch, NOW + 20) == "has_access"
+    assert run(channels.expire_due, True, NOW + 10 + 120) == [(1, ch, True, "VIP")]
+    assert run(channels.trial_request, 1, ch, NOW + 500) == "used"
+    assert run(channels.trial_claim, 1, ch, NOW + 500) is None
+
+
+def test_stale_trial_request_does_not_start(run):
+    make_user(run, 1)
+    ch = add_channel(run)
+    run(channels.trial_request, 1, ch, NOW)
+    assert run(channels.trial_claim, 1, ch, NOW + channels.TRIAL_REQUEST_TTL + 1) is None
+    assert run(channels.trial_request, 1, ch, NOW + 5000) == "ok", "nothing was consumed"
+
+
+def test_channel_payment_and_refund(run):
+    make_user(run, 1)
+    ch = add_channel(run)
+    plan = run(lambda c: c.execute(
+        "INSERT INTO plans(title, days, stars, channel_id) VALUES('30 Days', 30, 300, ?)",
+        (ch,)).lastrowid)
+    payload = payments.Order(1, plan, 30, 300, ch).payload()
+    assert run(payments.check_pre_checkout, 1, "XTR", 300, payload) is None
+    assert run(payments.check_pre_checkout, 1, "XTR", 300, f"sub|1|{plan}|30|300|0")
+    assert pay(run, 1, "c1", payload, 300) == "applied"
+    assert run(channels.sub, 1, ch)["expires_at"] == NOW + 30 * DAY
+    assert sub(run, 1) is None
+    assert payments.Order.parse(f"sub|1|{plan}|30|300").channel_id == 0, "old invoices still parse"
+    run(payments.mark_refunded, "c1", NOW)
+    assert run(channels.sub, 1, ch)["expires_at"] == NOW
+
+
+def test_legacy_settings_become_channels(loop, tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    database = Database(path)
+    loop.run_until_complete(database.connect())
+    loop.run_until_complete(database.execute(
+        "INSERT INTO settings(key, value) VALUES('premium_channel_id', '-1001'), "
+        "('premium_channel_link', 'https://t.me/+abc')"))
+    loop.run_until_complete(database.execute("DELETE FROM settings WHERE key='channels_migrated'"))
+    loop.run_until_complete(database.close())
+    database = Database(path)
+    loop.run_until_complete(database.connect())
+    rows = loop.run_until_complete(database.all("SELECT * FROM channels"))
+    loop.run_until_complete(database.close())
+    assert [(r["title"], r["chat_id"], r["link"]) for r in rows] == [
+        ("Premium channel", -1001, "https://t.me/+abc")]

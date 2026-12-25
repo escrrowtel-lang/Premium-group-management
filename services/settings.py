@@ -42,6 +42,14 @@ _SPECS = [
     Spec("trial_text",
          "🎁 You have <b>{days} day(s) free</b> access. When it ends, pay with Stars to stay.",
          "html", "welcome", "Free trial message"),
+    Spec("trial_howto_text",
+         "🎁 <b>{minutes}-minute free trial</b> of <b>{channel}</b>.\n\n1. Tap the button below and send a join request.\n"
+         "2. I approve it and your {minutes} minutes start.\n3. After that I remove you unless you buy a plan with Stars.",
+         "html", "welcome", "Trial instructions"),
+    Spec("channel_trial_text",
+         "🎁 Your <b>{minutes}-minute free trial</b> of <b>{channel}</b> has started. "
+         "I will remove you when it ends unless you buy a plan.",
+         "html", "welcome", "Trial started message"),
     Spec("group_private_welcome", "1", "bool", "welcome", "Only-you message in groups"),
     Spec("dm_on_request", "1", "bool", "welcome", "DM instantly on join request"),
     Spec("approve_main_requests", "0", "bool", "welcome", "Approve main requests after DM"),
@@ -71,10 +79,6 @@ _SPECS = [
 
     Spec("main_chat_id", "", "chat", "chats", "Main group"),
     Spec("main_invite_link", "", "url", "chats", "Main group invite link"),
-    Spec("premium_group_id", "", "chat", "chats", "Premium group"),
-    Spec("premium_group_link", "", "url", "chats", "Premium group static link"),
-    Spec("premium_channel_id", "", "chat", "chats", "Premium channel"),
-    Spec("premium_channel_link", "", "url", "chats", "Premium channel static link"),
     Spec("advanced_group_id", "", "chat", "chats", "Advanced group"),
     Spec("advanced_group_link", "", "url", "chats", "Advanced group static link"),
 
@@ -82,6 +86,12 @@ _SPECS = [
     Spec("expired_text",
          "⌛ Your subscription for <b>{chats}</b> has ended.\n\n1. Tap <b>Renew</b> and pay with Stars.\n"
          "2. Then use the button to join again.", "html", "subs", "Expiry message"),
+    Spec("trial_end_text",
+         "⌛ Your free trial of <b>{channel}</b> has ended.\n\nTo come back, buy a plan with Stars. "
+         "I approve you right after payment.", "html", "subs", "Trial ended message"),
+    Spec("channel_expired_text",
+         "⌛ Your access to <b>{channel}</b> has ended.\n\nRenew with Stars to join again.",
+         "html", "subs", "Channel expiry message"),
     Spec("reminder_hours", "24,1", "hours", "subs", "Reminder hours before expiry"),
 
     Spec("payments_enabled", "1", "bool", "payments", "Stars payments"),

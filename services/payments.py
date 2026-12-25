@@ -4,7 +4,7 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 
-from services import subscriptions, users
+from services import channels, subscriptions, users
 from utils.timeutil import now_ts
 
 CURRENCY = "XTR"
@@ -16,14 +16,15 @@ class Order:
     plan_id: int
     days: int
     stars: int
+    channel_id: int = 0  # 0 = All access
 
     def payload(self) -> str:
-        return f"sub|{self.user_id}|{self.plan_id}|{self.days}|{self.stars}"
+        return f"sub|{self.user_id}|{self.plan_id}|{self.days}|{self.stars}|{self.channel_id}"
 
     @staticmethod
     def parse(payload: str) -> "Order | None":
         parts = (payload or "").split("|")
-        if len(parts) != 5 or parts[0] != "sub":
+        if len(parts) not in (5, 6) or parts[0] != "sub":
             return None
         try:
             return Order(*(int(p) for p in parts[1:]))
@@ -47,10 +48,18 @@ def check_pre_checkout(
     if (
         plan is None or not plan["enabled"] or plan["stars"] != amount
         or order.stars != amount or plan["days"] != order.days
+        or plan["channel_id"] != order.channel_id
     ):
         return "This offer has changed. Please use /buy again."
-    sub = subscriptions.get(conn, user_id)
-    if sub is not None and sub["is_lifetime"]:
+    if order.channel_id:
+        channel = channels.get(conn, order.channel_id)
+        if channel is None or not channel["enabled"] or channel["chat_id"] is None:
+            return "This channel is not available right now."
+        held = channels.sub(conn, user_id, order.channel_id)
+    else:
+        held = subscriptions.get(conn, user_id)
+    glob = subscriptions.get(conn, user_id)
+    if (held is not None and held["is_lifetime"]) or (glob is not None and glob["is_lifetime"]):
         return "You already have lifetime access."
     return None
 
@@ -75,25 +84,32 @@ def apply_payment(
         "SELECT 1 FROM payments WHERE telegram_charge_id=?", (charge_id,)
     ).fetchone():
         return "duplicate"
-    users_row = users.get(conn, user_id)
-    if users_row is None:
+    if users.get(conn, user_id) is None:
         users.upsert(conn, user_id, None, "")
     order = Order.parse(payload)
-    valid = order is not None and order.user_id == user_id and order.stars == stars
+    channel = channels.get(conn, order.channel_id) if order and order.channel_id else None
+    valid = (order is not None and order.user_id == user_id and order.stars == stars
+             and (order.channel_id == 0 or channel is not None))
     title = "Unknown"
     if valid:
         plan = conn.execute("SELECT title FROM plans WHERE id=?", (order.plan_id,)).fetchone()
         title = plan["title"] if plan else ("Lifetime" if order.days == 0 else f"{order.days} days")
+        title = f"{channel['title']} · {title}" if channel else f"All access · {title}"
     conn.execute(
         "INSERT INTO payments(telegram_charge_id, provider_charge_id, user_id, plan_title, "
-        "days, stars, status, created_at) VALUES(?,?,?,?,?,?,?,?)",
+        "days, stars, status, created_at, channel_id) VALUES(?,?,?,?,?,?,?,?,?)",
         (charge_id, provider_charge_id, user_id, title, order.days if valid else 0, stars,
-         "paid" if valid else "unmatched", now),
+         "paid" if valid else "unmatched", now, order.channel_id if valid else 0),
     )
     users.log(conn, user_id, "payment", f"{stars} XTR, {title}")
     if not valid:
         return "unmatched"
-    if order.days == 0:
+    if order.channel_id:
+        if order.days == 0:
+            channels.set_lifetime(conn, user_id, order.channel_id, now)
+        else:
+            channels.add_days(conn, user_id, order.channel_id, order.days, now)
+    elif order.days == 0:
         subscriptions.set_lifetime(conn, user_id, now)
     else:
         subscriptions.add_days(conn, user_id, order.days, now)
@@ -112,7 +128,12 @@ def mark_refunded(conn: sqlite3.Connection, charge_id: str, now: int | None = No
         "UPDATE payments SET status='refunded', refunded_at=? WHERE id=?", (now, row["id"])
     )
     if row["status"] == "paid":
-        if row["days"] == 0:
+        if row["channel_id"]:
+            if row["days"] == 0:
+                channels.clear_lifetime(conn, row["user_id"], row["channel_id"], now)
+            else:
+                channels.remove_days(conn, row["user_id"], row["channel_id"], row["days"], now)
+        elif row["days"] == 0:
             subscriptions.clear_lifetime(conn, row["user_id"], now)
         else:
             subscriptions.remove_days(conn, row["user_id"], row["days"], now)

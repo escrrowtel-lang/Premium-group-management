@@ -61,22 +61,25 @@ docker run -d --restart unless-stopped --env-file .env -v premiumbot-data:/app/d
 
 1. Send `/start` to your bot, then `/admin`.
 2. Add the bot as **administrator** to each chat. It then messages you with
-   buttons to mark the chat as Main, Premium group, Premium channel or Advanced.
-   You can also set them under **Groups & Channels** (ID, @username or a
-   forwarded channel post). That screen also reports missing permissions.
+   buttons to mark the chat as a **new Paid channel**, the Main group or the
+   Advanced group. Main and Advanced can also be set under **Groups & Channels**;
+   paid channels are managed under **Subscriptions**. Both screens report missing
+   permissions.
 
    | Chat | Bot permissions |
    |---|---|
    | Main group / channel | *Invite users via link* (to receive join requests); *Ban users* if bans should apply |
-   | Premium group / channel, Advanced group | *Invite users via link*, *Ban users* |
+   | Paid channels, Advanced group | *Invite users via link*, *Ban users* |
    | Channel used for onboarding prompts | *Post messages* |
 
 3. Set the **Main group invite link**.
-4. Check prices under **Subscriptions**. Only *1 Day = 15 Stars* is enabled at
-   first; 7 days, 30 days and Lifetime are there with suggested prices, disabled.
+4. Open **Subscriptions** and add each paid channel: name, description, chat, free
+   trial minutes and its own plans (days and Stars price). The built-in *All access*
+   plans (1 Day = 15 Stars enabled; 7, 30 days and Lifetime disabled) sell one pass
+   for every channel; disable them if you sell channels separately.
 5. Set the **Custom Link** and **Fast Access** links. Fast Access opens your link
    directly: the bot asks for no payment there. If it is a Telegram Stars monthly
-   subscription link, do not also set that chat as a Premium group or channel.
+   subscription link, do not also add that chat as a paid channel.
 6. Set your `/paysupport` and `/terms` texts under **Bot Settings**.
 
 ## How it works
@@ -102,9 +105,21 @@ off for that chat and enable **Approve main requests after DM** (Welcome Editor)
 This does not open a lasting chat. Buttons in that message therefore open the
 bot, so the user presses Start and can receive later reminders.
 
-In premium chats an unpaid requester gets a payment message; after paying they
-send the request again. On expiry, the message names the premium chats and has
-Renew and Join-again buttons.
+In a paid channel an unpaid requester gets a message with a buy button and their
+request stays pending; the bot approves it the moment payment arrives (or an admin
+grants access). On expiry the message names the channel and has a buy button.
+
+### Paid channels and free trials
+Every paid channel has its own name, description, plans and trial length. Users
+choose from a catalog (`/buy`), read the description and pick a plan. A plan buys
+only that channel; an *All access* plan or referral reward days open all of them.
+
+**Free trial** (per channel, once per person, minutes set by you; use 2 to test):
+the user taps *Free trial*, sends a join request through the bot's link, and the
+bot approves it, saying the trial has started. The clock starts at approval. When
+it ends the bot removes them (they can come back after paying) and tells them to
+buy. Admins always have access, so test with a non-admin account. The expiry check
+runs every 15 seconds, so removal can lag by up to about half a minute.
 
 ### Free trial and only-you messages
 A new joiner or requester of the main or a premium chat gets **1 free day** once,

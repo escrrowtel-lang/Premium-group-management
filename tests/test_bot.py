@@ -147,7 +147,9 @@ def env(loop, tmp_path):
     logging.getLogger().addHandler(errors)
     env = Env(loop, app, session)
     env.run(app.settings.set("main_chat_id", str(MAIN)))
-    env.run(app.settings.set("premium_group_id", str(PREMIUM)))
+    env.run(app.db.execute(
+        "INSERT INTO channels(title, description, chat_id, trial_minutes) "
+        "VALUES('VIP Club', 'Best signals', ?, 5)", PREMIUM))
     env.run(app.settings.set("trial_days", "0"))  # trial tests switch it on
     yield env
     logging.getLogger().removeHandler(errors)
@@ -186,7 +188,8 @@ def test_every_admin_section_renders(env):
     buttons = [b.callback_data for row in home for b in row]
     assert len(buttons) == 17
     for data in buttons + ["a:s:subs", "a:p:view:1", "a:m:view:1", "a:u:view:1",
-                           "a:u:buys:1", "a:plist:0", "a:tx:0", "a:admins"]:
+                           "a:u:buys:1", "a:plist:0", "a:tx:0", "a:admins", "a:c:view:1",
+                           "a:c:view:0"]:
         before = len(env.session.calls)
         env.tap(ADMIN, data)
         assert len(env.session.calls) > before, data
@@ -255,12 +258,12 @@ def test_join_sends_private_welcome_only_to_started_users(env):
 def test_join_requests_are_gated(env):
     env.message(ALICE, "/start")
     env.join_request(ALICE, PREMIUM)
-    assert env.session.sent("DeclineChatJoinRequest")
+    assert not env.session.sent("ApproveChatJoinRequest")
+    assert not env.session.sent("DeclineChatJoinRequest"), "unpaid requests stay pending"
     env.join_request(BOB, PREMIUM, creator=ADMIN)
-    assert len(env.session.sent("DeclineChatJoinRequest")) == 1, "other links are left alone"
+    assert not env.session.sent("ApproveChatJoinRequest"), "other links are left alone"
     env.tap(ADMIN, f"a:u:life:{ALICE}")
-    env.join_request(ALICE, PREMIUM)
-    assert env.session.sent("ApproveChatJoinRequest")
+    assert env.session.sent("ApproveChatJoinRequest"), "approved as soon as access is granted"
 
 
 def test_expired_user_is_removed(env):
@@ -319,12 +322,11 @@ def test_main_request_approved_after_message_when_enabled(env):
     assert names.index("SendMessage") < names.index("ApproveChatJoinRequest")
 
 
-def test_unpaid_premium_request_is_told_how_to_pay_before_decline(env):
+def test_unpaid_request_is_told_how_to_pay_and_left_pending(env):
     env.join_request(BOB, PREMIUM)
-    names = [n for n, _ in env.session.calls]
-    assert names.index("SendMessage") < names.index("DeclineChatJoinRequest")
+    assert not env.session.sent("DeclineChatJoinRequest")
     button = env.session.sent("SendMessage", BOB)[0].reply_markup.inline_keyboard[0][0]
-    assert button.url.endswith("?start=buy")
+    assert button.url.endswith("?start=ch_1")
 
 
 ADVANCED = -1000000000003
@@ -333,12 +335,12 @@ ADVANCED = -1000000000003
 def test_free_trial_is_given_once(env):
     env.run(env.app.settings.set("trial_days", "1"))
     env.join_request(BOB, PREMIUM)
-    assert env.session.sent("ApproveChatJoinRequest")
+    assert len(env.session.sent("ApproveChatJoinRequest")) == 1
     assert any("day(s) free" in m.text for m in env.session.sent("SendMessage", BOB))
     env.run(env.app.db.execute("UPDATE subscriptions SET expires_at=1"))
     env.run(worker.tick(env.app))
     env.join_request(BOB, PREMIUM)
-    assert env.session.sent("DeclineChatJoinRequest")
+    assert len(env.session.sent("ApproveChatJoinRequest")) == 1, "no second free day"
     assert env.one("SELECT expires_at FROM subscriptions")[0] == 1
 
 
@@ -395,3 +397,120 @@ def test_share_can_wait_for_approval_and_forged_links_are_ignored(env):
     assert env.one("SELECT referral_total FROM users WHERE user_id=?", ALICE)[0] == 0
     env.join(BOB, MAIN)
     assert env.one("SELECT referral_total FROM users WHERE user_id=?", ALICE)[0] == 1
+
+
+# ---- paid channels ---------------------------------------------------------
+def add_channel_plan(env, days=30, stars=300):
+    env.run(env.app.db.execute(
+        "INSERT INTO plans(title, days, stars, channel_id) VALUES(?,?,?,1)",
+        f"{days} Days", days, stars))
+    return env.one("SELECT MAX(id) FROM plans")[0]
+
+
+def test_catalog_lists_channels_with_description_and_plans(env):
+    plan_id = add_channel_plan(env)
+    env.message(ALICE, "/start")
+    env.tap(ALICE, "u:buy")
+    rows = env.session.sent("EditMessageText")[-1].reply_markup.inline_keyboard
+    assert [r[0].callback_data for r in rows] == ["u:ch:1", "u:ch:0"]
+    env.tap(ALICE, "u:ch:1")
+    page = env.session.sent("EditMessageText")[-1]
+    assert "VIP Club" in page.text and "Best signals" in page.text
+    callbacks = [b.callback_data for row in page.reply_markup.inline_keyboard for b in row]
+    assert f"u:plan:{plan_id}" in callbacks and "u:trial:1" in callbacks
+
+
+def test_channel_payment_grants_only_that_channel_and_approves_pending_request(env):
+    plan_id = add_channel_plan(env)
+    env.message(ALICE, "/start")
+    env.join_request(ALICE, PREMIUM)
+    assert not env.session.sent("ApproveChatJoinRequest")
+    env.tap(ALICE, f"u:plan:{plan_id}")
+    invoice = env.session.sent("SendInvoice")[0]
+    assert invoice.title == "VIP Club" and invoice.payload.endswith("|1")
+    env.feed(pre_checkout_query={
+        "id": "q", "from": tg_user(ALICE), "currency": "XTR", "total_amount": 300,
+        "invoice_payload": invoice.payload})
+    assert env.session.sent("AnswerPreCheckoutQuery")[-1].ok
+    env.message(ALICE, successful_payment={
+        "currency": "XTR", "total_amount": 300, "invoice_payload": invoice.payload,
+        "telegram_payment_charge_id": "ch-1", "provider_payment_charge_id": ""})
+    assert env.session.sent("ApproveChatJoinRequest")
+    assert env.one("SELECT channel_id FROM channel_subs")[0] == 1
+    assert env.one("SELECT * FROM subscriptions") is None, "not an All-access pass"
+    assert env.one("SELECT channel_id FROM payments")[0] == 1
+    env.tap(ADMIN, "a:refund_ok:1")
+    assert env.session.sent("RefundStarPayment")
+    env.run(worker.tick(env.app))
+    assert env.one("SELECT expires_at FROM channel_subs")[0] <= env.one(
+        "SELECT updated_at FROM channel_subs")[0] + 1
+
+
+def test_pre_checkout_rejects_wrong_channel(env):
+    plan_id = add_channel_plan(env)
+    env.message(ALICE, "/start")
+    bad = f"sub|{ALICE}|{plan_id}|30|300|0"
+    env.feed(pre_checkout_query={
+        "id": "q", "from": tg_user(ALICE), "currency": "XTR", "total_amount": 300,
+        "invoice_payload": bad})
+    assert not env.session.sent("AnswerPreCheckoutQuery")[-1].ok
+
+
+def test_free_trial_approves_then_removes_and_asks_for_payment(env):
+    env.message(ALICE, "/start")
+    env.tap(ALICE, "u:trial:1")
+    howto = env.session.sent("SendMessage", ALICE)[-1]
+    assert "5-minute free trial" in howto.text and howto.reply_markup.inline_keyboard[0][0].url
+    assert env.one("SELECT COUNT(*) FROM trial_requests")[0] == 1
+    assert env.one("SELECT * FROM channel_subs") is None, "clock starts only on joining"
+    env.join_request(ALICE, PREMIUM)
+    assert env.session.sent("ApproveChatJoinRequest")
+    sub = env.one("SELECT expires_at, updated_at, is_trial FROM channel_subs")
+    assert sub["is_trial"] == 1 and sub["expires_at"] - sub["updated_at"] == 300
+    assert any("has started" in m.text for m in env.session.sent("SendMessage", ALICE))
+    env.session.members[(PREMIUM, ALICE)] = "member"
+    env.run(env.app.db.execute("UPDATE channel_subs SET expires_at=1"))
+    env.run(worker.tick(env.app))
+    assert env.session.sent("BanChatMember", PREMIUM)
+    assert env.session.sent("UnbanChatMember", PREMIUM)
+    ended = env.session.sent("SendMessage", ALICE)[-1]
+    assert "trial" in ended.text and ended.reply_markup.inline_keyboard[0][0].callback_data == "u:ch:1"
+    env.tap(ALICE, "u:trial:1")
+    assert "already used" in env.session.sent("AnswerCallbackQuery")[-1].text
+    env.join_request(ALICE, PREMIUM)
+    assert len(env.session.sent("ApproveChatJoinRequest")) == 1, "no second trial"
+
+
+def test_trial_minutes_are_editable_and_two_minutes_work(env):
+    env.tap(ADMIN, "a:c:trial:1")
+    env.message(ADMIN, "2")
+    assert env.one("SELECT trial_minutes FROM channels")[0] == 2
+    env.message(ALICE, "/start")
+    env.tap(ALICE, "u:trial:1")
+    env.join_request(ALICE, PREMIUM)
+    sub = env.one("SELECT expires_at - updated_at FROM channel_subs")
+    assert sub[0] == 120
+
+
+def test_admin_creates_and_edits_a_paid_channel(env):
+    env.tap(ADMIN, "a:c:new:0")
+    env.message(ADMIN, "Fast Pro")
+    assert env.one("SELECT title FROM channels WHERE id=2")[0] == "Fast Pro"
+    env.tap(ADMIN, "a:c:desc:2")
+    env.message(ADMIN, "Daily picks")
+    env.tap(ADMIN, "a:c:chat:2")
+    env.message(ADMIN, "-1000000000009")
+    env.tap(ADMIN, "a:p:new:2")
+    env.message(ADMIN, "7 Days | 7 | 90")
+    row = env.one("SELECT * FROM channels WHERE id=2")
+    assert (row["description"], row["chat_id"]) == ("Daily picks", -1000000000009)
+    assert env.one("SELECT stars FROM plans WHERE channel_id=2")[0] == 90
+    env.tap(ADMIN, "a:c:delok:2")
+    assert env.one("SELECT COUNT(*) FROM plans WHERE channel_id=2")[0] == 0
+
+
+def test_all_access_pass_opens_every_channel(env):
+    env.message(ALICE, "/start")
+    env.tap(ADMIN, f"a:u:life:{ALICE}")
+    env.join_request(ALICE, PREMIUM)
+    assert env.session.sent("ApproveChatJoinRequest")

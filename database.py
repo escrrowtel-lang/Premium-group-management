@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS reminders (
 
 CREATE TABLE IF NOT EXISTS plans (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id INTEGER NOT NULL DEFAULT 0,   -- 0 = All access
     title    TEXT NOT NULL,
     days     INTEGER NOT NULL,           -- 0 means lifetime
     stars    INTEGER NOT NULL,
@@ -65,6 +66,7 @@ CREATE TABLE IF NOT EXISTS payments (
     telegram_charge_id TEXT NOT NULL UNIQUE,
     provider_charge_id TEXT,
     user_id            INTEGER NOT NULL,
+    channel_id         INTEGER NOT NULL DEFAULT 0,
     plan_title         TEXT NOT NULL,
     days               INTEGER NOT NULL,
     stars              INTEGER NOT NULL,
@@ -88,6 +90,44 @@ CREATE TABLE IF NOT EXISTS share_links (
     chat_id INTEGER NOT NULL,
     link    TEXT NOT NULL,
     PRIMARY KEY (user_id, chat_id)
+);
+
+CREATE TABLE IF NOT EXISTS channels (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    title         TEXT NOT NULL,
+    description   TEXT NOT NULL DEFAULT '',
+    chat_id       INTEGER,
+    link          TEXT NOT NULL DEFAULT '',
+    trial_minutes INTEGER NOT NULL DEFAULT 5,
+    enabled       INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS channel_subs (
+    user_id     INTEGER NOT NULL,
+    channel_id  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL DEFAULT 0,
+    is_lifetime INTEGER NOT NULL DEFAULT 0,
+    is_trial    INTEGER NOT NULL DEFAULT 0,
+    status      TEXT NOT NULL DEFAULT 'active',
+    updated_at  INTEGER NOT NULL,
+    PRIMARY KEY (user_id, channel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_chsubs_expiry ON channel_subs(status, expires_at);
+
+CREATE TABLE IF NOT EXISTS channel_reminders (
+    user_id    INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    hours      INTEGER NOT NULL,
+    PRIMARY KEY (user_id, channel_id, expires_at, hours)
+);
+
+-- A trial the user asked for; the clock starts when they actually join.
+CREATE TABLE IF NOT EXISTS trial_requests (
+    user_id    INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, channel_id)
 );
 
 CREATE TABLE IF NOT EXISTS milestones (
@@ -143,6 +183,29 @@ CREATE INDEX IF NOT EXISTS idx_events_user ON events(user_id, id);
 """
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Upgrade databases created by earlier versions."""
+    for table in ("plans", "payments"):
+        columns = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if "channel_id" not in columns:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN channel_id INTEGER NOT NULL DEFAULT 0")
+    if conn.execute("SELECT 1 FROM settings WHERE key='channels_migrated'").fetchone():
+        return
+    conn.execute("INSERT INTO settings(key, value) VALUES('channels_migrated', '1')")
+
+    def setting(key: str) -> str:
+        row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return row[0] if row else ""
+
+    # The old single "Premium group" / "Premium channel" become paid channels.
+    for id_key, link_key, title in (("premium_group_id", "premium_group_link", "Premium group"),
+                                    ("premium_channel_id", "premium_channel_link", "Premium channel")):
+        raw = setting(id_key)
+        if raw.lstrip("-").isdigit():
+            conn.execute("INSERT INTO channels(title, chat_id, link, trial_minutes) VALUES(?,?,?,0)",
+                         (title, int(raw), setting(link_key)))
+
+
 def _seed(conn: sqlite3.Connection) -> None:
     now = int(time.time())
     first = conn.execute("SELECT 1 FROM settings WHERE key='installed_at'").fetchone() is None
@@ -184,6 +247,7 @@ class Database:
             self._conn = conn
 
         await self._submit(_open)
+        await self.run(_migrate)
         await self.run(_seed)
 
     async def run(self, fn: Callable[..., T], *args: Any) -> T:

@@ -7,7 +7,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import EphemeralMessageParameters, InlineKeyboardMarkup, LabeledPrice
 
 from keyboards import user as kb
-from services import access, messaging, payments, subscriptions, users
+from services import access, channels, messaging, payments, subscriptions, users
 from services.context import App
 from services.referrals import Credit
 from utils.text import esc, referral_link, render, share_url
@@ -25,17 +25,25 @@ async def share_target(app: App, user_id: int, chat_id: int | None = None) -> st
     return share_url(link, app.settings.get("share_text"))
 
 
-async def invoice_links(app: App, user_id: int) -> list[tuple[str, str]]:
-    """Payment links that open the Stars sheet directly, without pressing Start."""
-    plans = await app.db.all("SELECT * FROM plans WHERE enabled=1 ORDER BY days=0, days")
+async def invoice_links(app: App, user_id: int) -> list[tuple[str, str]] | None:
+    """Payment links that open the Stars sheet directly, without pressing Start.
+
+    None when there are too many offers for buttons in a group; the dashboard then
+    sends people to the bot's catalog instead.
+    """
+    offers = await app.db.run(channels.offers)
+    if len(offers) > 3:
+        return None
     items = []
-    for plan in plans:
+    for plan in offers:
+        label = f"{plan['ctitle']} · {plan['title']}" if plan["channel_id"] else plan["title"]
+        title = plan["ctitle"] if plan["channel_id"] else app.settings.get("invoice_title")
+        order = payments.Order(user_id, plan["id"], plan["days"], plan["stars"], plan["channel_id"])
         try:
             url = await app.bot.create_invoice_link(
-                title=app.settings.get("invoice_title")[:32],
-                description=render(
-                    app.settings.get("invoice_description"), plan=plan["title"])[:255],
-                payload=payments.Order(user_id, plan["id"], plan["days"], plan["stars"]).payload(),
+                title=title[:32],
+                description=render(app.settings.get("invoice_description"), plan=label)[:255],
+                payload=order.payload(),
                 currency=payments.CURRENCY,
                 prices=[LabeledPrice(label=plan["title"], amount=plan["stars"])],
                 provider_token="",
@@ -43,7 +51,7 @@ async def invoice_links(app: App, user_id: int) -> list[tuple[str, str]]:
         except TelegramAPIError as exc:
             log.warning("cannot create invoice link: %s", exc)
             continue
-        items.append((f"{app.settings.get('btn_pay_text')} · {plan['title']} {plan['stars']}⭐", url))
+        items.append((f"{app.settings.get('btn_pay_text')} · {label} {plan['stars']}⭐", url))
     return items
 
 
@@ -87,7 +95,7 @@ async def send_dashboard(
 
 async def give_trial(app: App, user_id: int) -> bool:
     days = app.settings.number("trial_days")
-    if not access.premium_chat_ids(app):
+    if not await access.channel_chat_ids(app):
         return False
     if await app.db.run(users.is_admin, user_id, app.config.admin_id):
         return False
@@ -102,6 +110,12 @@ async def send_trial_notice(app: App, chat_id: int) -> None:
     buttons = await access.premium_links(app)
     buttons.append(("▶️ Open bot", f"https://t.me/{app.bot_username}?start=welcome"))
     await messaging.send(app, chat_id, text, reply_markup=kb.links(buttons))
+
+
+async def send_channel_trial_notice(app: App, chat_id: int, channel, minutes: int) -> None:
+    text = render(app.settings.get("channel_trial_text"),
+                  minutes=minutes, channel=esc(channel["title"]))
+    await messaging.send(app, chat_id, text, reply_markup=kb.buy(channel["id"]))
 
 
 async def group_notice(app: App, chat_id: int, user_id: int) -> None:

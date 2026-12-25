@@ -2,23 +2,22 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 
 from aiogram.exceptions import TelegramAPIError
 
-from services import milestones, subscriptions, users
+from services import channels, milestones, users
 from services.context import App
 from utils.timeutil import now_ts
 
 log = logging.getLogger(__name__)
 
-# role -> (chat id setting, static link setting, label)
+# role -> (chat id setting, static link setting, label). Paid channels live in
+# the ``channels`` table and are classified as the role "channel".
 ROLES = {
     "main": ("main_chat_id", "main_invite_link", "Main group"),
-    "premium_group": ("premium_group_id", "premium_group_link", "Premium group"),
-    "premium_channel": ("premium_channel_id", "premium_channel_link", "Premium channel"),
     "advanced": ("advanced_group_id", "advanced_group_link", "Advanced group"),
 }
-PREMIUM_ROLES = ("premium_group", "premium_channel")
 LINK_NAME = "premium-bot"
 SHARE_PREFIX = "ref_"
 
@@ -29,12 +28,21 @@ def chat_id(app: App, role: str) -> int | None:
     return int(raw) if raw.lstrip("-").isdigit() else None
 
 
-def role_of(app: App, cid: int) -> str | None:
-    return next((role for role in ROLES if chat_id(app, role) == cid), None)
+async def classify(app: App, cid: int) -> tuple[str | None, sqlite3.Row | None]:
+    for role in ROLES:
+        if chat_id(app, role) == cid:
+            return role, None
+    channel = await app.db.run(channels.by_chat, cid)
+    return ("channel", channel) if channel is not None else (None, None)
 
 
-def premium_chat_ids(app: App) -> list[int]:
-    return [c for c in (chat_id(app, r) for r in PREMIUM_ROLES) if c is not None]
+async def channel_chat_ids(app: App) -> list[int]:
+    return await app.db.run(channels.chat_ids)
+
+
+async def channel_titles(app: App) -> str:
+    rows = await app.db.run(channels.listed)
+    return ", ".join(r["title"] for r in rows) or "Premium"
 
 
 async def is_member(app: App, cid: int, user_id: int) -> bool | None:
@@ -51,29 +59,58 @@ async def is_member(app: App, cid: int, user_id: int) -> bool | None:
     return False
 
 
-async def invite_link(app: App, role: str) -> str | None:
-    """A join-request link made by the bot, else the admin's static link.
+async def _join_request_link(app: App, cid: int) -> str | None:
+    key = f"link_cache:{cid}"
+    cached = app.settings.get(key)
+    if cached:
+        return cached
+    try:
+        link = await app.bot.create_chat_invite_link(
+            cid, name=LINK_NAME, creates_join_request=True)
+    except TelegramAPIError as exc:
+        log.warning("cannot create invite link for %s: %s", cid, exc)
+        return None
+    await app.settings.set(key, link.invite_link)
+    return link.invite_link
 
-    Join requests through the bot's link are approved only for entitled users,
-    so sharing the link does not share access.
-    """
-    cid = chat_id(app, role)
-    # The advanced group uses only the admin's own link; the bot never creates one.
-    if cid is not None and role != "advanced":
-        key = f"link_cache:{cid}"
-        cached = app.settings.get(key)
-        if cached:
-            return cached
-        try:
-            link = await app.bot.create_chat_invite_link(
-                cid, name=LINK_NAME, creates_join_request=True
-            )
-        except TelegramAPIError as exc:
-            log.warning("cannot create invite link for %s: %s", cid, exc)
-        else:
-            await app.settings.set(key, link.invite_link)
-            return link.invite_link
+
+async def invite_link(app: App, role: str) -> str | None:
+    """Static link for the main/advanced group. The bot never makes links for the
+    advanced group; the admin handles who joins it."""
     return app.settings.get(ROLES[role][1]) or None
+
+
+async def channel_link(app: App, channel: sqlite3.Row) -> str | None:
+    """A join-request link made by the bot, else the channel's static link.
+
+    Requests through the bot's link are approved only for entitled users, so
+    sharing the link does not share access.
+    """
+    link = await _join_request_link(app, channel["chat_id"]) if channel["chat_id"] else None
+    return link or channel["link"] or None
+
+
+async def channel_links(app: App, rows: list[sqlite3.Row] | None = None) -> list[tuple[str, str]]:
+    if rows is None:
+        rows = await app.db.run(channels.listed)
+    links = []
+    for channel in rows:
+        url = await channel_link(app, channel)
+        if url:
+            links.append((channel["title"], url))
+    return links
+
+
+async def premium_links(app: App) -> list[tuple[str, str]]:
+    return await channel_links(app)
+
+
+async def user_links(app: App, user_id: int) -> list[tuple[str, str]]:
+    """Links to every channel this user can currently enter."""
+    def mine(conn):
+        return [c for c in channels.listed(conn) if channels.entitled(conn, user_id, c["id"])]
+
+    return await channel_links(app, await app.db.run(mine))
 
 
 async def share_link(app: App, user_id: int, cid: int) -> str | None:
@@ -94,37 +131,45 @@ async def share_link(app: App, user_id: int, cid: int) -> str | None:
     return link.invite_link
 
 
-async def premium_links(app: App) -> list[tuple[str, str]]:
-    links = []
-    for role in PREMIUM_ROLES:
-        url = await invite_link(app, role)
-        if url:
-            links.append((ROLES[role][2], url))
-    return links
-
-
-async def chat_titles(app: App, chat_ids: list[int]) -> str:
-    titles = []
-    for cid in chat_ids:
-        try:
-            titles.append((await app.bot.get_chat(cid)).title or str(cid))
-        except TelegramAPIError as exc:
-            log.warning("cannot read chat %s: %s", cid, exc)
-    return ", ".join(titles) or "Premium"
-
-
-async def entitled(app: App, user_id: int, role: str) -> bool:
+async def entitled(app: App, user_id: int, role: str = "advanced") -> bool:
+    """Advanced-group entitlement (referral reward)."""
     def check(conn) -> bool:
         if users.is_admin(conn, user_id, app.config.admin_id):
             return True
         user = users.get(conn, user_id)
         if user is None or user["is_banned"]:
             return False
-        if role == "advanced":
-            return milestones.has_grant(conn, user_id, "advanced")
-        return subscriptions.is_active(subscriptions.get(conn, user_id))
+        return milestones.has_grant(conn, user_id, "advanced")
 
     return await app.db.run(check)
+
+
+async def entitled_channel(app: App, user_id: int, channel_id: int) -> bool:
+    def check(conn) -> bool:
+        if users.is_admin(conn, user_id, app.config.admin_id):
+            return True
+        user = users.get(conn, user_id)
+        if user is None or user["is_banned"]:
+            return False
+        return channels.entitled(conn, user_id, channel_id)
+
+    return await app.db.run(check)
+
+
+async def approve_pending(app: App, user_id: int) -> None:
+    """After a payment or grant: approve any waiting join requests of this user."""
+    def chats(conn):
+        user = users.get(conn, user_id)
+        if user is None or user["is_banned"]:
+            return []
+        return [c["chat_id"] for c in channels.listed(conn)
+                if channels.entitled(conn, user_id, c["id"])]
+
+    for cid in await app.db.run(chats):
+        try:
+            await app.bot.approve_chat_join_request(cid, user_id)
+        except TelegramAPIError:
+            pass  # no pending request, or already a member
 
 
 async def process_removals(app: App) -> None:
@@ -140,7 +185,7 @@ async def process_removals(app: App) -> None:
                 done = True
             elif job["reason"] == "expired" and (
                 not app.settings.flag("expiry_removal_enabled")
-                or subscriptions.is_active(await app.db.run(subscriptions.get, uid))
+                or await app.db.run(channels.entitled_chat, uid, cid)
             ):
                 done = True
             else:
@@ -170,8 +215,13 @@ async def process_removals(app: App) -> None:
             )
 
 
+async def _all_chats(app: App) -> list[int]:
+    fixed = [c for c in (chat_id(app, r) for r in ROLES) if c is not None]
+    return fixed + await channel_chat_ids(app)
+
+
 async def ban(app: App, user_id: int) -> None:
-    chats = [c for c in (chat_id(app, r) for r in ROLES) if c is not None]
+    chats = await _all_chats(app)
 
     def work(conn) -> None:
         conn.execute("UPDATE users SET is_banned=1 WHERE user_id=?", (user_id,))
@@ -194,10 +244,8 @@ async def unban(app: App, user_id: int) -> None:
         users.log(conn, user_id, "unbanned")
 
     await app.db.run(work)
-    for role in ROLES:
-        cid = chat_id(app, role)
-        if cid is not None:
-            try:
-                await app.bot.unban_chat_member(cid, user_id, only_if_banned=True)
-            except TelegramAPIError as exc:
-                log.warning("unban in %s failed: %s", cid, exc)
+    for cid in await _all_chats(app):
+        try:
+            await app.bot.unban_chat_member(cid, user_id, only_if_banned=True)
+        except TelegramAPIError as exc:
+            log.warning("unban in %s failed: %s", cid, exc)

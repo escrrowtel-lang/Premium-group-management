@@ -1,10 +1,11 @@
-"""Subscription Management: plans, prices, durations."""
+"""Plans (price and duration) of a paid channel or of All access."""
 from __future__ import annotations
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
+from handlers.admin.channels import channel_view
 from handlers.admin.common import action, ask, show
 from keyboards import admin as akb
 from keyboards.user import cb
@@ -19,57 +20,52 @@ def _length(days: int) -> str:
     return "Lifetime" if days == 0 else f"{days} day(s)"
 
 
-async def menu_view(app: App) -> tuple[str, list]:
-    plans = await app.db.all("SELECT * FROM plans ORDER BY days=0, days")
-    rows = [[cb(f"{'✅' if p['enabled'] else '🚫'} {p['title']} · {p['stars']}⭐",
-                f"a:p:view:{p['id']}")] for p in plans]
-    rows.append([cb("➕ New plan", "a:p:new:0")])
-    rows += akb.setting_rows(app.settings, "subs")
-    rows.append(akb.back())
-    return "<b>📅 Subscription Management</b>\n✅ plans are offered to users.", rows
-
-
 async def plan_view(app: App, plan_id: int) -> tuple[str, list]:
-    p = await app.db.one("SELECT * FROM plans WHERE id=?", plan_id)
+    p = await app.db.one(
+        "SELECT p.*, c.title AS ctitle FROM plans p LEFT JOIN channels c ON c.id=p.channel_id "
+        "WHERE p.id=?", plan_id)
     if p is None:
-        return await menu_view(app)
-    text = (f"<b>{esc(p['title'])}</b>\nDuration: {_length(p['days'])}\n"
+        return "Plan not found.", [akb.back("a:subs")]
+    where = esc(p["ctitle"]) if p["channel_id"] else "All access"
+    text = (f"<b>{esc(p['title'])}</b> · {where}\nDuration: {_length(p['days'])}\n"
             f"Price: {p['stars']} ⭐\nOffered: {'yes' if p['enabled'] else 'no'}")
     rows = [
         [cb("💰 Price", f"a:p:price:{plan_id}"), cb("⏳ Duration", f"a:p:days:{plan_id}")],
         [cb("🏷 Name", f"a:p:title:{plan_id}"),
          cb("🚫 Disable" if p["enabled"] else "✅ Enable", f"a:p:toggle:{plan_id}")],
         [cb("🗑 Delete", f"a:p:del:{plan_id}")],
-        akb.back("a:subs"),
+        akb.back(f"a:c:view:{p['channel_id']}"),
     ]
     return text, rows
 
 
-async def menu(query: CallbackQuery, state: FSMContext, app: App) -> None:
-    await state.clear()
-    await show(query, *await menu_view(app))
-
-
 async def operate(query: CallbackQuery, state: FSMContext, app: App) -> None:
     _, _, op, raw = query.data.split(":")
-    plan_id = int(raw)
-    if op == "view":
-        await show(query, *await plan_view(app, plan_id))
-    elif op == "toggle":
-        await app.db.execute("UPDATE plans SET enabled=1-enabled WHERE id=?", plan_id)
-        await show(query, *await plan_view(app, plan_id))
-    elif op == "del":
-        await app.db.execute("DELETE FROM plans WHERE id=?", plan_id)
-        await show(query, *await menu_view(app))
-    elif op == "new":
+    ident = int(raw)
+    if op == "new":  # ident is the channel id (0 = All access)
         await ask(query, state, "Send: <code>name | days | stars</code>\n"
-                  "Use 0 days for lifetime. Example: <code>14 Days | 14 | 160</code>",
-                  "plan_new", back="a:subs")
+                  "Use 0 days for lifetime. Example: <code>30 Days | 30 | 300</code>",
+                  "plan_new", back=f"a:c:view:{ident}", cid=ident)
+        return
+    plan = await app.db.one("SELECT * FROM plans WHERE id=?", ident)
+    if plan is None:
+        await query.answer("Plan not found.", show_alert=True)
+        return
+    cid = plan["channel_id"]
+    if op == "view":
+        await show(query, *await plan_view(app, ident))
+    elif op == "toggle":
+        await app.db.execute("UPDATE plans SET enabled=1-enabled WHERE id=?", ident)
+        await show(query, *await plan_view(app, ident))
+    elif op == "del":
+        await app.db.execute("DELETE FROM plans WHERE id=?", ident)
+        await show(query, *await channel_view(app, cid))
     else:
         prompt = {"price": "Send the price in Stars.",
                   "days": "Send the duration in days (0 = lifetime).",
                   "title": "Send the new plan name."}[op]
-        await ask(query, state, prompt, "plan_edit", back="a:subs", plan_id=plan_id, field=op)
+        await ask(query, state, prompt, "plan_edit", back=f"a:c:view:{cid}",
+                  plan_id=ident, field=op)
 
 
 def _title(raw: str) -> str:
@@ -87,7 +83,8 @@ async def create(message: Message, app: App, data: dict) -> str:
     title = _title(parts[0])
     days = integer(parts[1], 0, 36500)
     price = integer(parts[2], 1, MAX_STARS)
-    await app.db.execute("INSERT INTO plans(title, days, stars) VALUES(?,?,?)", title, days, price)
+    await app.db.execute("INSERT INTO plans(title, days, stars, channel_id) VALUES(?,?,?,?)",
+                         title, days, price, data["cid"])
     return "✅ Plan created."
 
 
@@ -109,7 +106,6 @@ async def update(message: Message, app: App, data: dict) -> str:
 
 def build_router() -> Router:
     router = Router(name="admin_plans")
-    router.callback_query.register(menu, F.data == "a:subs")
     router.callback_query.register(
         operate, F.data.regexp(r"^a:p:(view|toggle|del|new|price|days|title):\d+$"))
     return router

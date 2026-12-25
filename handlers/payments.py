@@ -11,16 +11,21 @@ from utils.text import render
 
 async def send_invoice(query: CallbackQuery, app: App) -> None:
     plan_id = query.data.rsplit(":", 1)[1]
-    plan = await app.db.one("SELECT * FROM plans WHERE id=? AND enabled=1", int(plan_id))
-    if plan is None or not app.settings.flag("payments_enabled"):
+    plan = await app.db.one(
+        "SELECT p.*, c.title AS ctitle, c.enabled AS cenabled, c.chat_id AS cchat FROM plans p "
+        "LEFT JOIN channels c ON c.id=p.channel_id WHERE p.id=? AND p.enabled=1", int(plan_id))
+    if (plan is None or not app.settings.flag("payments_enabled")
+            or (plan["channel_id"] and (not plan["cenabled"] or plan["cchat"] is None))):
         await query.answer("This plan is not available.", show_alert=True)
         return
     user_id = query.from_user.id
-    order = payments.Order(user_id, plan["id"], plan["days"], plan["stars"])
+    order = payments.Order(user_id, plan["id"], plan["days"], plan["stars"], plan["channel_id"])
+    label = f"{plan['ctitle']} · {plan['title']}" if plan["channel_id"] else plan["title"]
+    title = plan["ctitle"] if plan["channel_id"] else app.settings.get("invoice_title")
     await app.bot.send_invoice(
         chat_id=user_id,
-        title=app.settings.get("invoice_title")[:32],
-        description=render(app.settings.get("invoice_description"), plan=plan["title"])[:255],
+        title=title[:32],
+        description=render(app.settings.get("invoice_description"), plan=label)[:255],
         payload=order.payload(),
         currency=payments.CURRENCY,
         prices=[LabeledPrice(label=plan["title"], amount=plan["stars"])],
@@ -51,7 +56,7 @@ async def paid(message: Message, app: App) -> None:
             user_id=user_id, stars=info.total_amount, payload=info.invoice_payload,
         )
     )
-    await stars.payment_done(app, user_id, result, info.total_amount)
+    await stars.payment_done(app, user_id, result, info.total_amount, info.invoice_payload)
 
 
 async def refunded(message: Message, app: App) -> None:

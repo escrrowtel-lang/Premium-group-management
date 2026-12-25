@@ -3,12 +3,13 @@ from __future__ import annotations
 
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, Message
 
 from keyboards import user as kb
-from services import access, milestones, referrals, subscriptions, users, welcome
+from services import access, channels, milestones, referrals, subscriptions, users, welcome
 from services.context import App
-from utils.text import esc, parse_ref
+from utils.text import esc, parse_ref, render
 from utils.timeutil import now_ts
 
 
@@ -54,27 +55,126 @@ async def start(message: Message, command: CommandObject, app: App) -> None:
     if link and main is not None and await access.is_member(app, main, user_id) is False:
         text += f'\n\n👉 <a href="{link.replace(chr(34), "%22")}">Join our main group</a>'
     await message.answer(text, reply_markup=markup)
-    if command.args == "buy":
-        await show_plans(message, app)
+    arg = command.args or ""
+    if arg == "buy":
+        await show_catalog(message, app, user_id)
+    elif arg.startswith("ch_") and arg[3:].isdigit():
+        view = await channel_view(app, user_id, int(arg[3:]), back=True)
+        if view is not None:
+            await message.answer(view[0], reply_markup=view[1])
 
 
-async def show_plans(message: Message, app: App) -> None:
+async def channel_view(app: App, user_id: int, cid: int, back: bool):
+    """Description, plans and trial button of one paid channel (0 = All access)."""
+    def load(conn):
+        if cid:
+            channel = channels.get(conn, cid)
+            if channel is None or not channel["enabled"] or channel["chat_id"] is None:
+                return None
+        else:
+            channel = None
+        plans = conn.execute(
+            "SELECT * FROM plans WHERE channel_id=? AND enabled=1 ORDER BY days=0, days",
+            (cid,)).fetchall()
+        held = channels.sub(conn, user_id, cid) if cid else subscriptions.get(conn, user_id)
+        trial = bool(channel and channel["trial_minutes"] > 0
+                     and not channels.trial_used(conn, user_id, cid)
+                     and not channels.entitled(conn, user_id, cid))
+        return channel, plans, held, subscriptions.get(conn, user_id), trial
+
+    data = await app.db.run(load)
+    if data is None:
+        return None
+    channel, plans, held, glob, trial = data
+    if channel:
+        text = f"<b>{esc(channel['title'])}</b>"
+        if channel["description"]:
+            text += f"\n\n{channel['description']}"
+    else:
+        text = "<b>🌟 All access</b>\nOne pass that opens every paid channel."
+    text += f"\n\nYour access: {subscriptions.describe(held)}"
+    if channel and subscriptions.is_active(glob):
+        text += "\n(Included in your All-access pass.)"
+    rows = []
+    if app.settings.flag("payments_enabled"):
+        rows += [[kb.cb(f"{p['title']} — {p['stars']} ⭐", f"u:plan:{p['id']}")] for p in plans]
+    if trial:
+        rows.append([kb.cb(f"🎁 Free trial ({channel['trial_minutes']} min)", f"u:trial:{cid}")])
+    if back:
+        rows.append([kb.cb("⬅️ All channels", "u:buy")])
+    return text, kb.markup(rows)
+
+
+async def show_catalog(target: Message, app: App, user_id: int, edit: bool = False) -> None:
     if not app.settings.flag("payments_enabled"):
-        await message.answer("Payments are currently disabled.")
+        await target.answer("Payments are currently disabled.")
         return
-    plans = await app.db.all("SELECT * FROM plans WHERE enabled=1 ORDER BY days=0, days")
-    if not plans:
-        await message.answer("No plans are available right now.")
+    entries = await app.db.run(channels.catalog)
+    if not entries:
+        await target.answer("No plans are available right now.")
         return
-    await message.answer("⭐ Choose your plan:", reply_markup=kb.plans(plans))
+    if len(entries) == 1:
+        view = await channel_view(app, user_id, entries[0][0], back=False)
+        text, markup = view if view else ("No plans are available right now.", None)
+    else:
+        text = "⭐ Choose what you want:"
+        markup = kb.markup([[kb.cb(title, f"u:ch:{cid}")] for cid, title in entries])
+    if edit:
+        try:
+            await target.edit_text(text, reply_markup=markup)
+            return
+        except TelegramBadRequest:
+            pass
+    await target.answer(text, reply_markup=markup)
+
+
+async def open_channel(query: CallbackQuery, app: App) -> None:
+    cid = int(query.data.rsplit(":", 1)[1])
+    view = await channel_view(app, query.from_user.id, cid, back=True)
+    if view is None:
+        await query.answer("This channel is not available.", show_alert=True)
+        return
+    try:
+        await query.message.edit_text(view[0], reply_markup=view[1])
+    except TelegramBadRequest:
+        await query.message.answer(view[0], reply_markup=view[1])
+    await query.answer()
+
+
+TRIAL_REPLIES = {
+    "used": "You already used the free trial of this channel.",
+    "has_access": "You already have access to this channel.",
+    "banned": "You cannot start a trial.",
+    "disabled": "There is no free trial for this channel.",
+    "unavailable": "This channel is not available.",
+}
+
+
+async def start_trial(query: CallbackQuery, app: App) -> None:
+    cid = int(query.data.rsplit(":", 1)[1])
+    user_id = query.from_user.id
+    result = await app.db.run(channels.trial_request, user_id, cid)
+    if result != "ok":
+        await query.answer(TRIAL_REPLIES.get(result, "Not available."), show_alert=True)
+        return
+    channel = await app.db.run(channels.get, cid)
+    url = await access.channel_link(app, channel) if channel else None
+    if url is None:
+        await query.answer("This channel's link is not set up yet.", show_alert=True)
+        return
+    text = render(app.settings.get("trial_howto_text"),
+                  minutes=channel["trial_minutes"], channel=esc(channel["title"]))
+    await query.message.answer(text, reply_markup=kb.links([(f"Join {channel['title']}", url)]))
+    await query.answer()
 
 
 async def status_text(app: App, user_id: int) -> str:
     def load(conn):
         return (users.get(conn, user_id), subscriptions.get(conn, user_id),
-                milestones.progress(conn, user_id))
+                milestones.progress(conn, user_id),
+                conn.execute("SELECT s.*, c.title FROM channel_subs s JOIN channels c ON c.id=s.channel_id WHERE s.user_id=?", (user_id,)).fetchall())
 
-    user, sub, goals = await app.db.run(load)
+    user, sub, goals, held = await app.db.run(load)
     s = app.settings
     lines = [
         f"⭐ Subscription: {subscriptions.describe(sub)}",
@@ -82,6 +182,9 @@ async def status_text(app: App, user_id: int) -> str:
         f"🏅 Total successful referrals: {user['referral_total']}",
         f"🎁 Days earned from referrals: {user['referral_days']}",
     ]
+    for h in held:
+        if subscriptions.is_active(h):
+            lines.append(f"📺 {esc(h['title'])}: {subscriptions.describe(h)}")
     if goals:
         lines.append("\n<b>Milestones</b>")
         for m, done in goals:
@@ -100,9 +203,7 @@ async def status(message: Message, app: App) -> None:
     buttons = []
     if app.settings.flag("referral_enabled"):
         buttons.append(("📤 Share my link", await welcome.share_target(app, user_id)))
-    sub = await app.db.run(subscriptions.get, user_id)
-    if subscriptions.is_active(sub):
-        buttons += await access.premium_links(app)
+    buttons += await access.user_links(app, user_id)
     if await access.entitled(app, user_id, "advanced"):
         if await app.db.run(milestones.has_grant, user_id, "advanced"):
             row = await app.db.one(
@@ -146,7 +247,7 @@ def build_router() -> Router:
 
     @router.message(Command("buy"))
     async def buy(message: Message, app: App) -> None:
-        await show_plans(message, app)
+        await show_catalog(message, app, message.from_user.id)
 
     @router.message(Command("help"))
     async def help_(message: Message) -> None:
@@ -165,11 +266,13 @@ def build_router() -> Router:
 
     @router.callback_query(F.data == "u:buy")
     async def buy_button(query: CallbackQuery, app: App) -> None:
-        await show_plans(query.message, app)
+        await show_catalog(query.message, app, query.from_user.id, edit=True)
         await query.answer()
 
     router.callback_query.register(fast_access, F.data == "u:fast")
     router.callback_query.register(custom_unset, F.data == "u:custom")
+    router.callback_query.register(open_channel, F.data.regexp(r"^u:ch:\d+$"))
+    router.callback_query.register(start_trial, F.data.regexp(r"^u:trial:\d+$"))
 
     @router.callback_query()
     async def unknown(query: CallbackQuery) -> None:

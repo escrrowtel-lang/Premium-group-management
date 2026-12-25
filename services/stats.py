@@ -20,6 +20,9 @@ def collect(conn: sqlite3.Connection) -> dict[str, int]:
         "blocked": count("SELECT COUNT(*) FROM users WHERE is_blocked=1"),
         "active": count(
             "SELECT COUNT(*) FROM subscriptions WHERE is_lifetime=1 OR expires_at>?", now),
+        "channel_active": count(
+            "SELECT COUNT(DISTINCT user_id) FROM channel_subs WHERE is_lifetime=1 OR expires_at>?",
+            now),
         "lifetime": count("SELECT COUNT(*) FROM subscriptions WHERE is_lifetime=1"),
         "referrals": count("SELECT SUM(referral_total) FROM users"),
         "pending_referrals": count("SELECT COUNT(*) FROM referral_claims WHERE credited=0"),
