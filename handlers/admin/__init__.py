@@ -5,7 +5,7 @@ from aiogram import F, Router
 from aiogram.filters import BaseFilter
 
 from handlers.admin import (broadcast, channels, common, milestones, panel, payments, plans,
-                            users)
+                            posts, users)
 from services import users as user_service
 from services.context import App
 
@@ -23,7 +23,7 @@ def build_admin_router() -> Router:
     router.message.filter(F.chat.type == "private", IsAdmin())
     router.callback_query.filter(F.data.startswith("a:"), IsAdmin())
     # common first (commands), then sections; text input handler last.
-    for module in (common, panel, users, channels, plans, milestones, payments, broadcast):
+    for module in (common, panel, users, channels, plans, milestones, payments, posts, broadcast):
         router.include_router(module.build_router())
     router.include_router(common.build_input_router())
     return router

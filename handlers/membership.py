@@ -15,7 +15,7 @@ from aiogram.types import ChatJoinRequest, ChatMemberUpdated
 
 from keyboards import user as kb
 from keyboards.admin import cb, markup
-from services import access, channels, messaging, referrals, users, welcome
+from services import access, captcha, channels, messaging, referrals, users, welcome
 from services.context import App
 from utils.text import esc, parse_ref, render
 from utils.timeutil import DAY, now_ts
@@ -85,6 +85,9 @@ async def on_member(event: ChatMemberUpdated, app: App) -> None:
         await app.db.execute(
             "UPDATE users SET member_since=COALESCE(member_since, ?) WHERE user_id=?",
             now_ts(), member.id)
+    if was and not is_now:
+        await app.db.execute(
+            "DELETE FROM captcha_pending WHERE user_id=? AND chat_id=?", member.id, event.chat.id)
     if was or not is_now:
         return
     s = app.settings
@@ -112,6 +115,9 @@ async def on_member(event: ChatMemberUpdated, app: App) -> None:
 
     if role == "advanced" or row["is_banned"]:
         return
+    if (role == "main" and event.chat.type in ("group", "supergroup")
+            and s.flag("captcha_enabled")):
+        await captcha.challenge(app, event.chat.id, member)
     if role == "channel":
         minutes = await app.db.run(channels.trial_claim, member.id, channel["id"])
         if minutes:

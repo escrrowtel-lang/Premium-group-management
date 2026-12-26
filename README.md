@@ -134,6 +134,24 @@ not offer this in channels, where only the private message applies.
 The **Advanced group** uses only the static link you set. The bot never creates a
 link for it and never approves or declines its join requests.
 
+### Paid posts
+
+Sell a single message (text, photo, video, file…) for Stars, without any channel subscription.
+In the panel open **Payment Management → Paid posts → New paid post**, enter `title | price`,
+then press **Content** and send the locked message. Share the link shown on the post screen
+(`t.me/<bot>?start=pp_<id>`) or press **Post teaser to a chat** to publish a teaser with an
+Unlock button in any chat where the bot may post. After payment the content is copied to the
+buyer, with forwarding and saving blocked unless you switch **Protection** off. Buyers can open
+the link again to get it again. Refunding a purchase takes the unlock back. Keep the content
+message in your chat with the bot: the bot copies it from there.
+
+### Captcha for new members
+
+Off by default. Turn on **Groups & Channels → Captcha for new members** to mute everyone who joins
+the main group until they press the button. Those who do not press it within the time limit are
+removed (they can rejoin and try again). People who passed once are never asked again. The bot
+needs the *Restrict members* and *Delete messages* admin rights.
+
 ### Referrals
 **Share** sends the member's own join-request link to the group or channel they
 are in (the bot needs *Invite users via link*). A friend's join request through

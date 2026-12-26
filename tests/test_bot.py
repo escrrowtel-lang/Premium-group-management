@@ -514,3 +514,81 @@ def test_all_access_pass_opens_every_channel(env):
     env.tap(ADMIN, f"a:u:life:{ALICE}")
     env.join_request(ALICE, PREMIUM)
     assert env.session.sent("ApproveChatJoinRequest")
+
+
+PHOTO = [{"file_id": "f", "file_unique_id": "u", "width": 1, "height": 1}]
+
+
+def make_post(env, stars=50):
+    env.tap(ADMIN, "a:pp:new:0")
+    env.message(ADMIN, f"Secret signals | {stars}")
+    env.tap(ADMIN, "a:pp:content:1")
+    env.message(ADMIN, photo=PHOTO)
+
+
+def test_paid_post_is_sold_once_and_delivered_protected(env):
+    make_post(env)
+    row = env.one("SELECT title, stars, message_id FROM paid_posts")
+    assert (row[0], row[1]) == ("Secret signals", 50) and row[2]
+    env.message(ALICE, "/start pp_1")
+    assert not env.session.sent("CopyMessage", ALICE), "locked until paid"
+    offer = env.session.sent("SendMessage", ALICE)[-1]
+    assert offer.reply_markup.inline_keyboard[0][0].callback_data == "u:pp:1"
+    env.tap(ALICE, "u:pp:1")
+    invoice = env.session.sent("SendInvoice", ALICE)[0]
+    assert invoice.prices[0].amount == 50 and invoice.payload.startswith("post|")
+    env.feed(pre_checkout_query={
+        "id": "q", "from": tg_user(ALICE), "currency": "XTR", "total_amount": 50,
+        "invoice_payload": invoice.payload})
+    assert env.session.sent("AnswerPreCheckoutQuery")[-1].ok
+    pay = {"currency": "XTR", "total_amount": 50, "invoice_payload": invoice.payload,
+           "telegram_charge_id": "x", "telegram_payment_charge_id": "post-1",
+           "provider_payment_charge_id": ""}
+    env.message(ALICE, successful_payment=pay)
+    env.message(ALICE, successful_payment=pay)
+    copies = env.session.sent("CopyMessage", ALICE)
+    assert len(copies) == 1 and copies[0].protect_content is True
+    env.message(ALICE, "/start pp_1")  # already owns it: delivered again, not re-sold
+    assert len(env.session.sent("CopyMessage", ALICE)) == 2
+    assert len(env.session.sent("SendInvoice", ALICE)) == 1
+    assert env.one("SELECT COUNT(*) FROM subscriptions")[0] == 0
+    env.message(BOB, "/start pp_1")
+    assert not env.session.sent("CopyMessage", BOB)
+    env.tap(ADMIN, "a:refund_ok:1")
+    assert env.one("SELECT COUNT(*) FROM post_unlocks")[0] == 0
+
+
+def test_hidden_or_unfinished_post_is_not_sold(env):
+    env.tap(ADMIN, "a:pp:new:0")
+    env.message(ADMIN, "Draft | 10")
+    env.tap(ALICE, "u:pp:1")
+    assert not env.session.sent("SendInvoice")
+    env.tap(ADMIN, "a:pp:view:1")  # every admin screen renders
+    env.tap(ADMIN, "a:pp")
+
+
+def test_captcha_mutes_until_button_and_removes_on_timeout(env):
+    env.run(env.app.settings.set("captcha_enabled", "1"))
+    env.join(ALICE, MAIN)
+    restrict = env.session.sent("RestrictChatMember")[0]
+    assert restrict.user_id == ALICE and restrict.permissions.can_send_messages is False
+    assert env.one("SELECT COUNT(*) FROM captcha_pending")[0] == 1
+    env.tap(BOB, f"cap:{MAIN}:{ALICE}")  # someone else's button does nothing
+    assert env.one("SELECT COUNT(*) FROM captcha_pending")[0] == 1
+    env.tap(ALICE, f"cap:{MAIN}:{ALICE}")
+    assert env.one("SELECT COUNT(*) FROM captcha_pending")[0] == 0
+    assert env.session.sent("RestrictChatMember")[-1].permissions.can_send_messages is True
+    env.join(ALICE, MAIN)  # verified people are never asked twice
+    assert len(env.session.sent("RestrictChatMember")) == 2
+
+    env.join(BOB, MAIN)
+    env.run(env.app.db.execute("UPDATE captcha_pending SET deadline=0"))
+    env.run(worker.tick(env.app))
+    assert any(m.user_id == BOB for m in env.session.sent("BanChatMember"))
+    assert any(m.user_id == BOB for m in env.session.sent("UnbanChatMember"))
+    assert env.one("SELECT COUNT(*) FROM captcha_pending")[0] == 0
+
+
+def test_captcha_is_off_by_default(env):
+    env.join(ALICE, MAIN)
+    assert not env.session.sent("RestrictChatMember")

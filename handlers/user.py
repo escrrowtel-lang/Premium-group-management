@@ -7,6 +7,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, Message
 
 from keyboards import user as kb
+from handlers import posts as posts_handler
 from services import access, channels, milestones, referrals, subscriptions, users, welcome
 from services.context import App
 from utils.text import esc, parse_ref, render
@@ -49,13 +50,16 @@ async def handle_referral(app: App, user_id: int, referrer_id: int | None) -> No
 async def start(message: Message, command: CommandObject, app: App) -> None:
     user_id = message.from_user.id
     await handle_referral(app, user_id, parse_ref(command.args))
+    arg = command.args or ""
+    if arg.startswith("pp_") and arg[3:].isdigit():
+        await posts_handler.offer(app, user_id, int(arg[3:]))
+        return
     text, markup = await welcome.build(app, user_id)
     main = access.chat_id(app, "main")
     link = app.settings.get("main_invite_link")
     if link and main is not None and await access.is_member(app, main, user_id) is False:
         text += f'\n\n👉 <a href="{link.replace(chr(34), "%22")}">Join our main group</a>'
     await message.answer(text, reply_markup=markup)
-    arg = command.args or ""
     if arg == "buy":
         await show_catalog(message, app, user_id)
     elif arg.startswith("ch_") and arg[3:].isdigit():

@@ -40,7 +40,7 @@ def _nav(prefix: str, page: int, more: bool) -> list:
 async def menu(query: CallbackQuery, state: FSMContext, app: App) -> None:
     await state.clear()
     rows = akb.setting_rows(app.settings, "payments")
-    rows += [[cb("🧾 Browse / refund payments", "a:plist:0")],
+    rows += [[cb("🔒 Paid posts", "a:pp")], [cb("🧾 Browse / refund payments", "a:plist:0")],
              [cb("🔄 Recover missed payments", "a:reconcile")], akb.back()]
     await show(query, "<b>💳 Payment Management</b>\nPrices are set under Subscriptions.", rows)
 

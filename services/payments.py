@@ -32,18 +32,57 @@ class Order:
             return None
 
 
+@dataclass(frozen=True)
+class PostOrder:
+    user_id: int
+    post_id: int
+    stars: int
+
+    def payload(self) -> str:
+        return f"post|{self.user_id}|{self.post_id}|{self.stars}"
+
+    @staticmethod
+    def parse(payload: str) -> "PostOrder | None":
+        parts = (payload or "").split("|")
+        if len(parts) != 4 or parts[0] != "post":
+            return None
+        try:
+            return PostOrder(*(int(p) for p in parts[1:]))
+        except ValueError:
+            return None
+
+
+def known_payload(payload: str) -> bool:
+    return Order.parse(payload) is not None or PostOrder.parse(payload) is not None
+
+
+def _check_post(conn: sqlite3.Connection, user_id: int, amount: int, order: "PostOrder") -> str | None:
+    post = conn.execute("SELECT * FROM paid_posts WHERE id=?", (order.post_id,)).fetchone()
+    if (post is None or not post["enabled"] or post["message_id"] is None
+            or post["stars"] != amount or order.stars != amount):
+        return "This offer has changed. Please open the link again."
+    if conn.execute("SELECT 1 FROM post_unlocks WHERE user_id=? AND post_id=?",
+                    (user_id, order.post_id)).fetchone():
+        return "You have already unlocked this post."
+    return None
+
+
 def check_pre_checkout(
     conn: sqlite3.Connection, user_id: int, currency: str, amount: int, payload: str
 ) -> str | None:
     """Return None to approve, otherwise the message shown to the buyer."""
+    post_order = PostOrder.parse(payload)
     order = Order.parse(payload)
-    if order is None or currency != CURRENCY:
+    if (order is None and post_order is None) or currency != CURRENCY:
         return "This invoice is not valid."
-    if order.user_id != user_id:
+    buyer = post_order or order
+    if buyer.user_id != user_id:
         return "This invoice was created for another account. Use /buy."
     user = users.get(conn, user_id)
     if user is None or user["is_banned"]:
         return "You cannot make purchases with this bot."
+    if post_order is not None:
+        return _check_post(conn, user_id, amount, post_order)
     plan = conn.execute("SELECT * FROM plans WHERE id=?", (order.plan_id,)).fetchone()
     if (
         plan is None or not plan["enabled"] or plan["stars"] != amount
@@ -86,6 +125,9 @@ def apply_payment(
         return "duplicate"
     if users.get(conn, user_id) is None:
         users.upsert(conn, user_id, None, "")
+    post_order = PostOrder.parse(payload)
+    if post_order is not None:
+        return _apply_post(conn, charge_id, provider_charge_id, user_id, stars, post_order, now)
     order = Order.parse(payload)
     channel = channels.get(conn, order.channel_id) if order and order.channel_id else None
     valid = (order is not None and order.user_id == user_id and order.stars == stars
@@ -116,6 +158,23 @@ def apply_payment(
     return "applied"
 
 
+def _apply_post(conn, charge_id, provider_charge_id, user_id, stars, order, now) -> str:
+    post = conn.execute("SELECT * FROM paid_posts WHERE id=?", (order.post_id,)).fetchone()
+    valid = post is not None and order.user_id == user_id and order.stars == stars
+    title = f"Post: {post['title']}" if valid else "Unknown post"
+    conn.execute(
+        "INSERT INTO payments(telegram_charge_id, provider_charge_id, user_id, plan_title, "
+        "days, stars, status, created_at, post_id) VALUES(?,?,?,?,?,?,?,?,?)",
+        (charge_id, provider_charge_id, user_id, title, 0, stars,
+         "paid" if valid else "unmatched", now, order.post_id if valid else 0))
+    users.log(conn, user_id, "payment", f"{stars} XTR, {title}")
+    if not valid:
+        return "unmatched"
+    conn.execute("INSERT OR IGNORE INTO post_unlocks(user_id, post_id) VALUES(?,?)",
+                 (user_id, order.post_id))
+    return "applied"
+
+
 def mark_refunded(conn: sqlite3.Connection, charge_id: str, now: int | None = None) -> sqlite3.Row | None:
     """Mark refunded and take back the purchased access, once."""
     now = now or now_ts()
@@ -127,7 +186,10 @@ def mark_refunded(conn: sqlite3.Connection, charge_id: str, now: int | None = No
     conn.execute(
         "UPDATE payments SET status='refunded', refunded_at=? WHERE id=?", (now, row["id"])
     )
-    if row["status"] == "paid":
+    if row["status"] == "paid" and row["post_id"]:
+        conn.execute("DELETE FROM post_unlocks WHERE user_id=? AND post_id=?",
+                     (row["user_id"], row["post_id"]))
+    elif row["status"] == "paid":
         if row["channel_id"]:
             if row["days"] == 0:
                 channels.clear_lifetime(conn, row["user_id"], row["channel_id"], now)

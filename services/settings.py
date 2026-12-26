@@ -77,6 +77,11 @@ _SPECS = [
 
     Spec("custom_url", "", "url", "custom", "Destination link"),
 
+    Spec("captcha_enabled", "0", "bool", "chats", "Captcha for new members (main group)"),
+    Spec("captcha_timeout", "120", "int", "chats", "Captcha time limit (sec)", 20, 3600),
+    Spec("captcha_text",
+         "🛡 {first_name}, tap the button below within {seconds} seconds to prove you are human. "
+         "Until then you can't write here.", "html", "chats", "Captcha message"),
     Spec("main_chat_id", "", "chat", "chats", "Main group"),
     Spec("main_invite_link", "", "url", "chats", "Main group invite link"),
     Spec("advanced_group_id", "", "chat", "chats", "Advanced group"),

@@ -360,3 +360,58 @@ def test_legacy_settings_become_channels(loop, tmp_path):
     loop.run_until_complete(database.close())
     assert [(r["title"], r["chat_id"], r["link"]) for r in rows] == [
         ("Premium channel", -1001, "https://t.me/+abc")]
+
+
+# ---- paid posts -----------------------------------------------------------
+def _post(run, stars=50):
+    return run(lambda c: c.execute(
+        "INSERT INTO paid_posts(title, stars, from_chat_id, message_id, created_at) "
+        "VALUES('Secret', ?, 1, 7, ?)", (stars, NOW)).lastrowid)
+
+
+def _pay_post(run, uid, pid, stars=50, charge="c1"):
+    order = payments.PostOrder(uid, pid, stars)
+    return run(payments.apply_payment, charge_id=charge, provider_charge_id="", user_id=uid,
+               stars=stars, payload=order.payload(), now=NOW)
+
+
+def test_post_payment_unlocks_once_and_gives_no_subscription(run):
+    make_user(run, 5)
+    pid = _post(run)
+    assert _pay_post(run, 5, pid) == "applied"
+    assert _pay_post(run, 5, pid) == "duplicate"
+    assert run(lambda c: c.execute("SELECT COUNT(*) FROM post_unlocks").fetchone()[0]) == 1
+    assert sub(run, 5) is None
+    assert run(lambda c: c.execute("SELECT post_id FROM payments").fetchone()[0]) == pid
+
+
+def test_post_pre_checkout_rules(run):
+    make_user(run, 5)
+    pid = _post(run)
+    good = payments.PostOrder(5, pid, 50).payload()
+    check = lambda payload, amount=50, uid=5: run(  # noqa: E731
+        payments.check_pre_checkout, uid, "XTR", amount, payload)
+    assert check(good) is None
+    assert check(good, amount=40) is not None
+    assert check(good, uid=6) is not None
+    assert check(payments.PostOrder(5, pid + 9, 50).payload()) is not None
+    _pay_post(run, 5, pid)
+    assert "already" in check(good)
+
+
+def test_post_refund_revokes_only_the_post(run):
+    make_user(run, 5)
+    run(subscriptions.add_days, 5, 3, NOW)
+    before = sub(run, 5)["expires_at"]
+    pid = _post(run)
+    _pay_post(run, 5, pid)
+    assert run(payments.mark_refunded, "c1", NOW) is not None
+    assert run(lambda c: c.execute("SELECT COUNT(*) FROM post_unlocks").fetchone()[0]) == 0
+    assert sub(run, 5)["expires_at"] == before
+    assert run(payments.mark_refunded, "c1", NOW) is None
+
+
+def test_post_payment_for_deleted_post_is_unmatched(run):
+    make_user(run, 5)
+    assert _pay_post(run, 5, 99) == "unmatched"
+    assert run(lambda c: c.execute("SELECT COUNT(*) FROM post_unlocks").fetchone()[0]) == 0

@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS payments (
     provider_charge_id TEXT,
     user_id            INTEGER NOT NULL,
     channel_id         INTEGER NOT NULL DEFAULT 0,
+    post_id            INTEGER NOT NULL DEFAULT 0,  -- >0: a paid-post purchase
     plan_title         TEXT NOT NULL,
     days               INTEGER NOT NULL,
     stars              INTEGER NOT NULL,
@@ -147,6 +148,33 @@ CREATE TABLE IF NOT EXISTS milestone_claims (
     PRIMARY KEY (user_id, milestone_id)
 );
 
+CREATE TABLE IF NOT EXISTS paid_posts (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    title        TEXT NOT NULL,
+    teaser       TEXT NOT NULL DEFAULT '',
+    stars        INTEGER NOT NULL,
+    from_chat_id INTEGER,                 -- where the locked message lives (admin's chat)
+    message_id   INTEGER,
+    protect      INTEGER NOT NULL DEFAULT 1,
+    subs_free    INTEGER NOT NULL DEFAULT 0,
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    created_at   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS post_unlocks (
+    user_id INTEGER NOT NULL,
+    post_id INTEGER NOT NULL,
+    PRIMARY KEY (user_id, post_id)
+);
+
+CREATE TABLE IF NOT EXISTS captcha_pending (
+    user_id    INTEGER NOT NULL,
+    chat_id    INTEGER NOT NULL,
+    message_id INTEGER,
+    deadline   INTEGER NOT NULL,
+    PRIMARY KEY (user_id, chat_id)
+);
+
 CREATE TABLE IF NOT EXISTS grants (
     user_id INTEGER NOT NULL,
     kind    TEXT NOT NULL,
@@ -189,6 +217,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         columns = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         if "channel_id" not in columns:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN channel_id INTEGER NOT NULL DEFAULT 0")
+    if "post_id" not in {r[1] for r in conn.execute("PRAGMA table_info(payments)")}:
+        conn.execute("ALTER TABLE payments ADD COLUMN post_id INTEGER NOT NULL DEFAULT 0")
     if conn.execute("SELECT 1 FROM settings WHERE key='channels_migrated'").fetchone():
         return
     conn.execute("INSERT INTO settings(key, value) VALUES('channels_migrated', '1')")

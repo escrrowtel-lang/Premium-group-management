@@ -6,7 +6,7 @@ import logging
 from aiogram.exceptions import TelegramAPIError
 
 from keyboards import user as kb
-from services import access, channels, messaging, payments, subscriptions
+from services import access, channels, messaging, payments, posts, subscriptions
 from services.context import App
 from utils.text import esc
 
@@ -24,6 +24,19 @@ async def balance(app: App) -> int | None:
 async def payment_done(
     app: App, user_id: int, result: str, stars: int, payload: str = ""
 ) -> None:
+    post_order = payments.PostOrder.parse(payload)
+    if post_order is not None:
+        if result == "applied":
+            if await posts.deliver(app, user_id, post_order.post_id):
+                await messaging.send(app, user_id, "✅ Payment received. Enjoy!")
+            await messaging.notify_admins(
+                app, f"⭐ {stars} Stars from <code>{user_id}</code> · paid post #{post_order.post_id}")
+        elif result == "unmatched":
+            await messaging.send(
+                app, user_id, "Your payment was received but needs a manual check. See /paysupport.")
+            await messaging.notify_admins(
+                app, f"⚠️ Unmatched post payment of {stars} Stars from <code>{user_id}</code>.")
+        return
     if result == "applied":
         order = payments.Order.parse(payload)
         cid = order.channel_id if order else 0
@@ -86,7 +99,7 @@ async def reconcile(app: App) -> int:
                 continue
             source, receiver = tx.source, tx.receiver
             if source is not None and source.type == "user" and source.invoice_payload:
-                if payments.Order.parse(source.invoice_payload) is None:
+                if not payments.known_payload(source.invoice_payload):
                     continue
                 result = await app.db.run(
                     lambda c: payments.apply_payment(

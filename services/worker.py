@@ -5,7 +5,7 @@ import asyncio
 import logging
 
 from keyboards import user as kb
-from services import access, channels, messaging, stars, subscriptions
+from services import access, captcha, channels, messaging, stars, subscriptions
 from services.context import App
 from utils.text import esc, render
 from utils.timeutil import DAY, fmt_left, fmt_ts, now_ts
@@ -56,6 +56,7 @@ async def tick(app: App) -> None:
             reply_markup=kb.buy(channel_id),
         )
     await access.process_removals(app)
+    await captcha.expire(app)
 
 
 async def cleanup(app: App) -> None:
